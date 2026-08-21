@@ -232,7 +232,7 @@ When a client tunes to `/auto/v{guideNumber}`:
       ├─ tuneBackoff.allow()       check per-channel backoff
       │
       ▼
-  SessionManager.subscribe()       shared_session.go:896
+  SessionManager.subscribe()       shared_session.go
       │
       ├─ getOrCreateSession()      find existing or create new
       │   │
@@ -248,7 +248,7 @@ When a client tunes to `/auto/v{guideNumber}`:
       └─ session.waitReady()       block until source is up
 ```
 
-### Inside `session.run()` (`shared_session.go:1548`)
+### Inside `session.run()` (`shared_session.go`)
 
 ```
   run()
@@ -297,10 +297,11 @@ reads initial bytes from the upstream and performs MPEG-TS analysis:
    packet containing the earliest parameter set), dropping leading bytes
    that precede the random-access point.
 
-`readStartupProbeWithRandomAccess()` always reads startup bytes and inventory,
-but random-access cutover scanning/trimming is only enforced when
-`requireRandomAccess=true` (recovery startup, and optionally initial startup in
-ffmpeg modes when `STARTUP_RANDOM_ACCESS_RECOVERY_ONLY=false`).
+`readStartupProbeWithRandomAccess()` always reads startup bytes and inventory.
+With the default `STARTUP_RANDOM_ACCESS_RECOVERY_ONLY=false`, initial and
+recovery startup both enforce the random-access cutover in ffmpeg modes when
+`slate_av` recovery continuity is enabled. Setting the flag to `true` is an
+explicit compatibility rollback that relaxes only initial startup.
 
 Detached startup-probe `Read(...)` workers are protected by a fixed global
 budget (`16`). When blocked transports saturate this budget, additional startup
@@ -549,17 +550,26 @@ every published chunk starts and ends on a TS packet boundary.
 
 ### Watchdog
 
-`runCycle()` (`shared_session.go:1808`) runs the pump in a goroutine and
-monitors it with a ticker (default interval 250 ms, clamped to
-`stallDetect / 2`).
+`runCycle()` runs the pump in a goroutine and monitors it with a ticker
+(default interval 250 ms, clamped against both `stallDetect / 2` and
+`stallFailoverGrace / 2`).
 
 On each tick:
 
 1. Check `pump.Stats().LastPublishAt`.
 2. If `time.Since(lastPublishAt) >= stallDetect` (default 4 s) and there are
-   subscribers, set `stallDetected = true` and cancel the pump context.
-3. Manual recovery requests arrive via `manualRecoveryCh` and cancel the
-   pump context, entering the same recovery path as stall detection.
+   subscribers, enter a **soft gap**. The publish coordinator emits the
+   live-to-filler transition and starts filler without canceling the pump or
+   FFmpeg process.
+3. If live bytes resume during `stallFailoverGrace` (default 4 s), the
+   coordinator drains filler, emits the filler-to-live boundary, and publishes
+   the resumed live packet. No recovery cycle, source failure, or stall count
+   is recorded.
+4. If the grace expires, one timer/publisher winner marks a hard stall, cancels
+   the pump, and reuses the already-running filler through source recovery.
+5. EOF, producer errors, and manual recovery bypass the grace and enter hard
+   recovery immediately. Zero-subscriber sessions stop filler and retain the
+   existing idle behavior.
 
 ### Stall policies
 
@@ -573,10 +583,18 @@ On each tick:
 
 After a stall or source error:
 
-1. **Short-lived failure classification** — if the source ran for less than
-   `cycleFailureMinHealth` (default 20 s), a transient penalty is recorded.
-   Repeat short-lived failures escalate cooldown duration (1 s base, 12 s max,
-   reset after 45 s of stability).
+1. **Probation failure classification** — every selected source remains
+   probationary until it continuously publishes for `cycleFailureMinHealth`
+   (default 20 s). An early stall, EOF, or error is persisted as
+   `startup_passed_unstable_*`; it is not preceded by a success reset. A
+   self-recovered soft gap restarts the continuous-health clock.
+   A still-publishing source can also complete with `clean_idle` after the
+   last subscriber remains absent for a threshold of
+   `max(min(cycleFailureMinHealth, sessionIdleTimeout),
+   ceil(cycleFailureMinHealth/2))` when the idle timeout is positive. The
+   default is 10 seconds (half the 20-second live probation), preventing the
+   five-second idle timer from laundering very short early failures while
+   still allowing healthy shorter sessions to clear stale health.
 2. **Source failure recording** — `recordSourceFailure()` stages the failure
    into `recentSourceHealth` and asynchronously persists it to the database.
 3. **Cycle pacing** — `waitForRecoveryCyclePacing()` applies backoff between
@@ -592,7 +610,9 @@ After a stall or source error:
    factors include source cooldown, stream URL presence, and source-pool
    tuner availability (including full-but-reclaimable preemptible capacity in
    the same source pool).
-7. If recovery succeeds, the new pump cycle begins.
+7. If recovery succeeds, the new pump cycle begins with a new selection
+   generation and a fresh probation window. Exactly one source success is
+   persisted when that generation graduates.
 
 ### Burst pacing
 
@@ -606,7 +626,17 @@ loops from overwhelming upstream providers.
 ## Recovery Filler
 
 When `RecoveryFillerEnabled` is `true`, the system injects filler content into
-the ring buffer during recovery to prevent downstream client stalls.
+the ring buffer during both soft gaps and hard recovery to prevent downstream
+client stalls. A session-level publish coordinator serializes live packets,
+transition boundaries, and filler so live/filler payloads never interleave.
+During a resume cutover, the coordinator publishes an immutable `resuming`
+status snapshot and releases its state mutex before draining filler (including
+potentially slow `slate_av` process close). Later live publishers wait on the
+idempotent cutover completion signal, which the owner completes on every exit
+including invariant-failure guards. An initial inactive snapshot is published
+when the session is constructed, so tuner-status and disconnect classification
+stay lock-free even for gap-free sessions while watchdog reads remain
+responsive during cutover.
 
 ### Modes
 
@@ -721,7 +751,21 @@ The `streamProfile` struct captures:
 | `BitrateBPS`      | int64   | Bitrate (video > format > variant priority) |
 
 `probeStreamProfile()` runs ffprobe with JSON output, a 4-second default
-timeout, and `analyzeduration`/`probesize` tuned for quick detection.
+timeout, and `analyzeduration`/`probesize` tuned for quick detection. A shared
+session does not open this second upstream connection while its selected source
+is probationary. After graduation, a profile newer than
+`SOURCE_PROFILE_FRESHNESS` (default 24 hours) skips the probe; otherwise
+exact-URL probes are coalesced and different URLs are serialized per provider
+host. Provider-scope semaphore state is capped at 256 entries, with idle LRU
+pruning in O(1). When every cached scope is active, provider scopes use one of
+16 deterministic bounded overflow shards; this avoids global serialization
+and increments `stream_profile_probe_scope_overflow_total` so the degraded
+path is visible.
+Selection-generation checks
+prevent a canceled or stale probe from updating a replacement source. Probe
+logs expose only a sanitized URL plus bounded result classes
+(`success`, `timeout`, `upstream`, `decode`, `canceled`, or `error`); raw
+ffprobe errors that can contain credentials are not logged.
 Results feed two downstream consumers:
 
 - **Recovery filler** (`recovery_filler.go`): uses `Width`, `Height`,
@@ -903,45 +947,51 @@ All environment variables listed below have equivalent CLI flags (replace
 
 Ordered priority list for stall-heavy or unstable environments:
 
-1. **`STALL_DETECT`** (default `4s`) — Time without new bytes before a stall
-   is declared. If your upstream sources have bursty or high-latency delivery,
-   increase this to avoid false-positive stalls. Start with `6s`–`8s` and
-   observe `stall_count` in the tuner status API.
+1. **`STALL_DETECT`** (default `4s`) — Time without new bytes before subscriber
+   protection starts. Filler begins at this soft threshold; the producer is
+   not yet abandoned. Observe `soft_gap_*` fields and
+   `stream_soft_gaps_total` before raising it, because a larger value delays
+   filler as well as reducing sensitivity.
 
-2. **`STALL_HARD_DEADLINE`** (default `32s`) — Absolute maximum time to wait
-   for data before forcing recovery regardless of policy. Lower only if you
-   need faster failover; raise if upstream sources are known to have long
-   buffering gaps.
+2. **`STALL_FAILOVER_GRACE`** (default `4s`) — Additional time for the existing
+   producer and FFmpeg reconnect to resume. The default hard-failover threshold
+   is 8 s. Set `0` for the legacy single-threshold behavior. Keep the combined
+   threshold long enough for `FFMPEG_RW_TIMEOUT` and the generated reconnect
+   delay budget; the runtime warns when it is not.
 
-3. **`RECOVERY_FILLER_MODE`** (default `slate_av`) — What subscribers receive
+3. **`STALL_HARD_DEADLINE`** (default `32s`) — Maximum duration of the hard
+   source-recovery attempt after abandonment. It is separate from the 8 s
+   default threshold that decides when hard recovery begins.
+
+4. **`RECOVERY_FILLER_MODE`** (default `slate_av`) — What subscribers receive
    during recovery. Options: `null` (silence/black), `psi` (PAT/PMT only),
    `slate_av` (synthetic video+audio slate). Use `null` if clients tolerate
    brief signal loss; use `slate_av` if clients disconnect on empty streams.
 
-4. **`RECOVERY_FILLER_ENABLED`** (default `true`) — Master switch for recovery
+5. **`RECOVERY_FILLER_ENABLED`** (default `true`) — Master switch for recovery
    filler packets. Disable only if all clients handle signal gaps gracefully.
 
-5. **`TUNER_COUNT`** (default `2`) — Number of concurrent tuner slots. Set to
+6. **`TUNER_COUNT`** (default `2`) — Number of concurrent tuner slots. Set to
    match your expected concurrent channel demand. Each active channel
    (including background probes) consumes one slot.
 
-6. **`STARTUP_TIMEOUT`** (default `12s`) — How long to wait for the first bytes
+7. **`STARTUP_TIMEOUT`** (default `12s`) — How long to wait for the first bytes
    from an upstream source before declaring startup failure. Increase for slow
    providers or high-latency networks (e.g. `15s`–`20s`).
 
-7. **`STALL_POLICY`** (default `failover_source`) — Action on stall:
+8. **`STALL_POLICY`** (default `failover_source`) — Action on hard stall:
    `failover_source` tries the next source, `restart_same` retries the current
    source, `close_session` terminates the session. Use `restart_same` only
    when a single source is expected to recover on reconnect.
 
-8. **`STALL_MAX_FAILOVERS_PER_STALL`** (default `3`) — Maximum source failover
+9. **`STALL_MAX_FAILOVERS_PER_STALL`** (default `3`) — Maximum source failover
    attempts per stall event. Increase if you have many sources per channel.
 
-9. **`UPSTREAM_OVERLIMIT_COOLDOWN`** (default `3s`) — Pause duration after
+10. **`UPSTREAM_OVERLIMIT_COOLDOWN`** (default `3s`) — Pause duration after
    receiving HTTP 429 from upstream before retrying. Increase if your provider
    enforces strict rate limits.
 
-10. **`TUNE_BACKOFF_MAX_TUNES`** (default `8`) — Per-channel startup failure
+11. **`TUNE_BACKOFF_MAX_TUNES`** (default `8`) — Per-channel startup failure
     threshold within the backoff interval. If a channel fails this many times
     within `TUNE_BACKOFF_INTERVAL`, new tunes are rejected with 503 for the
     duration of `TUNE_BACKOFF_COOLDOWN`. Set to `0` to disable.

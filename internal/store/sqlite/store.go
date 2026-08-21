@@ -30,6 +30,7 @@ const (
 	maxCatalogSearchTermsLimit     = 256
 	maxCatalogSearchDisjunctsLimit = 128
 	maxCatalogSearchTermRunesLimit = 256
+	playlistRefreshSeenBatchSize   = 256
 )
 
 type CatalogSearchLimits struct {
@@ -139,8 +140,26 @@ ON CONFLICT(item_key) DO UPDATE SET
   tvg_logo=excluded.tvg_logo,
   attrs_json=excluded.attrs_json,
   last_seen_at=excluded.last_seen_at,
-  active=1;
+  active=1
+WHERE playlist_items.playlist_source_id IS NOT excluded.playlist_source_id
+   OR COALESCE(playlist_items.channel_key, '') IS NOT COALESCE(excluded.channel_key, '')
+   OR playlist_items.name IS NOT excluded.name
+   OR playlist_items.group_name IS NOT excluded.group_name
+   OR playlist_items.stream_url IS NOT excluded.stream_url
+   OR COALESCE(playlist_items.tvg_id, '') IS NOT COALESCE(excluded.tvg_id, '')
+   OR playlist_items.tvg_name IS NOT excluded.tvg_name
+   OR COALESCE(playlist_items.tvg_logo, '') IS NOT COALESCE(excluded.tvg_logo, '')
+   OR playlist_items.attrs_json IS NOT excluded.attrs_json
+   OR playlist_items.active IS NOT 1;
 `
+
+const ensurePlaylistRefreshSeenSQL = `
+CREATE TEMP TABLE IF NOT EXISTS playlist_refresh_seen (
+  item_key TEXT PRIMARY KEY
+) WITHOUT ROWID
+`
+
+const clearPlaylistRefreshSeenSQL = `DELETE FROM playlist_refresh_seen`
 
 // Store provides SQLite-backed catalog persistence.
 type Store struct {
@@ -242,30 +261,11 @@ func (s *Store) UpsertPlaylistItems(ctx context.Context, items []playlist.Item) 
 }
 
 func (s *Store) UpsertPlaylistItemsForSource(ctx context.Context, sourceID int64, items []playlist.Item) error {
-	_, err := s.upsertPlaylistItemsStream(ctx, sourceID, len(items), func(yield func(playlist.Item) error) error {
-		for _, item := range items {
-			if err := yield(item); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	_, err := s.upsertPlaylistItems(ctx, sourceID, items)
 	return err
 }
 
-// UpsertPlaylistItemsStream upserts playlist items from an incremental stream in one transaction.
-func (s *Store) UpsertPlaylistItemsStream(ctx context.Context, stream playlist.ItemStream) (int, error) {
-	return s.UpsertPlaylistItemsStreamForSource(ctx, primaryPlaylistSourceID, stream)
-}
-
-func (s *Store) UpsertPlaylistItemsStreamForSource(ctx context.Context, sourceID int64, stream playlist.ItemStream) (int, error) {
-	return s.upsertPlaylistItemsStream(ctx, sourceID, 0, stream)
-}
-
-func (s *Store) upsertPlaylistItemsStream(ctx context.Context, sourceID int64, itemTotal int, stream playlist.ItemStream) (int, error) {
-	if stream == nil {
-		return 0, fmt.Errorf("playlist item stream is required")
-	}
+func (s *Store) upsertPlaylistItems(ctx context.Context, sourceID int64, items []playlist.Item) (int, error) {
 	if sourceID <= 0 {
 		return 0, fmt.Errorf("playlist_source_id must be greater than zero")
 	}
@@ -290,6 +290,33 @@ func (s *Store) upsertPlaylistItemsStream(ctx context.Context, sourceID int64, i
 		return 0, err
 	}
 
+	seenTrace := s.beginSQLiteIOERRTrace("playlist_sync_write", "prepare_seen")
+	if _, err := tx.ExecContext(ctx, ensurePlaylistRefreshSeenSQL); err != nil {
+		s.endSQLiteIOERRTrace(seenTrace, err)
+		return 0, fmt.Errorf(
+			"playlist write failed at prepare_seen: %w%s",
+			err,
+			sqliteDiagSuffix(ctx, s.db, err, sqliteDiagOptions{
+				Phase:     "prepare_seen",
+				DBPath:    s.dbPath,
+				TraceRing: s.dbIOERRTrace,
+			}),
+		)
+	}
+	if _, err := tx.ExecContext(ctx, clearPlaylistRefreshSeenSQL); err != nil {
+		s.endSQLiteIOERRTrace(seenTrace, err)
+		return 0, fmt.Errorf(
+			"playlist write failed at clear_seen: %w%s",
+			err,
+			sqliteDiagSuffix(ctx, s.db, err, sqliteDiagOptions{
+				Phase:     "clear_seen",
+				DBPath:    s.dbPath,
+				TraceRing: s.dbIOERRTrace,
+			}),
+		)
+	}
+	s.endSQLiteIOERRTrace(seenTrace, nil)
+
 	prepareTrace := s.beginSQLiteIOERRTrace("playlist_sync_write", "prepare_upsert")
 	stmt, err := tx.PrepareContext(ctx, upsertItemSQL)
 	s.endSQLiteIOERRTrace(prepareTrace, err)
@@ -308,9 +335,11 @@ func (s *Store) upsertPlaylistItemsStream(ctx context.Context, sourceID int64, i
 
 	refreshMark := time.Now().UnixNano()
 	itemCount := 0
-	if err := stream(func(item playlist.Item) error {
+	itemTotal := len(items)
+	seenItemKeys := make([]string, 0, playlistRefreshSeenBatchSize)
+	for _, item := range items {
 		itemCount++
-		return s.execUpsertPlaylistItem(
+		itemKey, itemErr := s.execUpsertPlaylistItem(
 			ctx,
 			stmt,
 			sourceID,
@@ -319,12 +348,33 @@ func (s *Store) upsertPlaylistItemsStream(ctx context.Context, sourceID int64, i
 			itemCount,
 			itemTotal,
 		)
-	}); err != nil {
-		return 0, fmt.Errorf("playlist stream failed after %d items: %w", itemCount, err)
+		if itemErr != nil {
+			return 0, fmt.Errorf("playlist write failed after %d items: %w", itemCount, itemErr)
+		}
+		seenItemKeys = append(seenItemKeys, itemKey)
+		if len(seenItemKeys) == playlistRefreshSeenBatchSize {
+			if err := s.markPlaylistRefreshSeenBatch(ctx, tx, seenItemKeys, itemCount, itemTotal); err != nil {
+				return 0, err
+			}
+			seenItemKeys = seenItemKeys[:0]
+		}
+	}
+	if err := s.markPlaylistRefreshSeenBatch(ctx, tx, seenItemKeys, itemCount, itemTotal); err != nil {
+		return 0, err
 	}
 
 	markInactiveTrace := s.beginSQLiteIOERRTrace("playlist_sync_write", "mark_inactive")
-	if _, err := tx.ExecContext(ctx, `UPDATE playlist_items SET active = 0 WHERE playlist_source_id = ? AND last_seen_at <> ? AND active <> 0`, sourceID, refreshMark); err != nil {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE playlist_items
+		SET active = 0
+		WHERE playlist_source_id = ?
+		  AND active <> 0
+		  AND NOT EXISTS (
+		    SELECT 1
+		    FROM playlist_refresh_seen seen
+		    WHERE seen.item_key = playlist_items.item_key
+		  )
+	`, sourceID); err != nil {
 		s.endSQLiteIOERRTrace(markInactiveTrace, err)
 		return 0, fmt.Errorf(
 			"playlist write failed at mark_inactive: %w%s",
@@ -337,6 +387,21 @@ func (s *Store) upsertPlaylistItemsStream(ctx context.Context, sourceID int64, i
 		)
 	}
 	s.endSQLiteIOERRTrace(markInactiveTrace, nil)
+
+	clearSeenTrace := s.beginSQLiteIOERRTrace("playlist_sync_write", "clear_seen")
+	if _, err := tx.ExecContext(ctx, clearPlaylistRefreshSeenSQL); err != nil {
+		s.endSQLiteIOERRTrace(clearSeenTrace, err)
+		return 0, fmt.Errorf(
+			"playlist write failed at clear_seen: %w%s",
+			err,
+			sqliteDiagSuffix(ctx, s.db, err, sqliteDiagOptions{
+				Phase:     "clear_seen",
+				DBPath:    s.dbPath,
+				TraceRing: s.dbIOERRTrace,
+			}),
+		)
+	}
+	s.endSQLiteIOERRTrace(clearSeenTrace, nil)
 
 	commitTrace := s.beginSQLiteIOERRTrace("playlist_sync_write", "commit")
 	if err := tx.Commit(); err != nil {
@@ -363,19 +428,20 @@ func (s *Store) execUpsertPlaylistItem(
 	item playlist.Item,
 	itemIndex int,
 	itemTotal int,
-) error {
+) (string, error) {
 	attrsJSON, err := json.Marshal(item.Attrs)
 	if err != nil {
-		return fmt.Errorf("marshal attrs for %q: %w", item.ItemKey, err)
+		return "", fmt.Errorf("marshal attrs for %q: %w", item.ItemKey, err)
 	}
 	if len(attrsJSON) == 0 {
 		attrsJSON = []byte("{}")
 	}
+	itemKey := strings.TrimSpace(item.ItemKey)
 
 	upsertTrace := s.beginSQLiteIOERRTrace("playlist_sync_write", "upsert_item")
 	if _, err := stmt.ExecContext(
 		ctx,
-		strings.TrimSpace(item.ItemKey),
+		itemKey,
 		sourceID,
 		normalizeChannelKey(item.ChannelKey),
 		strings.TrimSpace(item.Name),
@@ -389,7 +455,7 @@ func (s *Store) execUpsertPlaylistItem(
 		refreshMark,
 	); err != nil {
 		s.endSQLiteIOERRTrace(upsertTrace, err)
-		return fmt.Errorf(
+		return "", fmt.Errorf(
 			"playlist write failed at upsert_item: %w%s",
 			err,
 			sqliteDiagSuffix(ctx, s.db, err, sqliteDiagOptions{
@@ -403,6 +469,49 @@ func (s *Store) execUpsertPlaylistItem(
 		)
 	}
 	s.endSQLiteIOERRTrace(upsertTrace, nil)
+	return itemKey, nil
+}
+
+func (s *Store) markPlaylistRefreshSeenBatch(
+	ctx context.Context,
+	tx *sql.Tx,
+	itemKeys []string,
+	itemIndex int,
+	itemTotal int,
+) error {
+	if len(itemKeys) == 0 {
+		return nil
+	}
+
+	var query strings.Builder
+	query.Grow(len("INSERT OR IGNORE INTO playlist_refresh_seen(item_key) VALUES ") + len(itemKeys)*4)
+	query.WriteString("INSERT OR IGNORE INTO playlist_refresh_seen(item_key) VALUES ")
+	args := make([]any, 0, len(itemKeys))
+	for i, itemKey := range itemKeys {
+		if i > 0 {
+			query.WriteByte(',')
+		}
+		query.WriteString("(?)")
+		args = append(args, itemKey)
+	}
+
+	trace := s.beginSQLiteIOERRTrace("playlist_sync_write", "mark_seen_batch")
+	if _, err := tx.ExecContext(ctx, query.String(), args...); err != nil {
+		s.endSQLiteIOERRTrace(trace, err)
+		return fmt.Errorf(
+			"playlist write failed at mark_seen_batch: %w%s",
+			err,
+			sqliteDiagSuffix(ctx, s.db, err, sqliteDiagOptions{
+				Phase:     "mark_seen_batch",
+				ItemIndex: itemIndex,
+				ItemTotal: itemTotal,
+				ItemKey:   itemKeys[len(itemKeys)-1],
+				DBPath:    s.dbPath,
+				TraceRing: s.dbIOERRTrace,
+			}),
+		)
+	}
+	s.endSQLiteIOERRTrace(trace, nil)
 	return nil
 }
 
@@ -1334,6 +1443,7 @@ func (s *Store) ensureFailoverSchema(ctx context.Context) error {
 		UPDATE playlist_items
 		SET channel_key = `+normalizedChannelKeySQLExpr+`
 		WHERE TRIM(COALESCE(channel_key, '')) <> ''
+		  AND COALESCE(channel_key, '') <> (`+normalizedChannelKeySQLExpr+`)
 	`); err != nil {
 		return fmt.Errorf("normalize playlist_items.channel_key: %w", err)
 	}
@@ -1343,6 +1453,9 @@ func (s *Store) ensureFailoverSchema(ctx context.Context) error {
 		SET first_seen_at = COALESCE(first_seen_at, COALESCE(updated_at, CAST(strftime('%s','now') AS INTEGER))),
 		    last_seen_at  = COALESCE(last_seen_at,  COALESCE(updated_at, CAST(strftime('%s','now') AS INTEGER))),
 		    active        = COALESCE(active, 1)
+		WHERE first_seen_at IS NULL
+		   OR last_seen_at IS NULL
+		   OR active IS NULL
 	`); err != nil {
 		return fmt.Errorf("backfill playlist_items lifecycle columns: %w", err)
 	}
@@ -1399,6 +1512,15 @@ func (s *Store) ensureFailoverSchema(ctx context.Context) error {
 		return err
 	}
 	if err := s.addColumnIfMissing(ctx, "dynamic_channel_queries", "search_regex", `ALTER TABLE dynamic_channel_queries ADD COLUMN search_regex INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	if err := s.addColumnIfMissing(ctx, "dynamic_channel_queries", "quality_min_bitrate_bps", `ALTER TABLE dynamic_channel_queries ADD COLUMN quality_min_bitrate_bps INTEGER`); err != nil {
+		return err
+	}
+	if err := s.addColumnIfMissing(ctx, "dynamic_channel_queries", "quality_min_resolution", `ALTER TABLE dynamic_channel_queries ADD COLUMN quality_min_resolution INTEGER`); err != nil {
+		return err
+	}
+	if err := s.addColumnIfMissing(ctx, "dynamic_channel_queries", "quality_min_fps", `ALTER TABLE dynamic_channel_queries ADD COLUMN quality_min_fps REAL`); err != nil {
 		return err
 	}
 	if err := s.addColumnIfMissing(ctx, "dynamic_channel_queries", "next_slot_cursor", `ALTER TABLE dynamic_channel_queries ADD COLUMN next_slot_cursor INTEGER NOT NULL DEFAULT 0`); err != nil {
@@ -1491,6 +1613,15 @@ func (s *Store) ensureFailoverSchema(ctx context.Context) error {
 		return err
 	}
 	if err := s.addColumnIfMissing(ctx, "published_channels", "dynamic_search_regex", `ALTER TABLE published_channels ADD COLUMN dynamic_search_regex INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	if err := s.addColumnIfMissing(ctx, "published_channels", "quality_min_bitrate_bps", `ALTER TABLE published_channels ADD COLUMN quality_min_bitrate_bps INTEGER`); err != nil {
+		return err
+	}
+	if err := s.addColumnIfMissing(ctx, "published_channels", "quality_min_resolution", `ALTER TABLE published_channels ADD COLUMN quality_min_resolution INTEGER`); err != nil {
+		return err
+	}
+	if err := s.addColumnIfMissing(ctx, "published_channels", "quality_min_fps", `ALTER TABLE published_channels ADD COLUMN quality_min_fps REAL`); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_published_channels_guide_number ON published_channels(guide_number)`); err != nil {

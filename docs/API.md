@@ -21,7 +21,9 @@
   - `BaseURL`
   - `LineupURL`
 - If `HTTP_ADDR_LEGACY` is set, discovery advertises that legacy port.
-- `BaseURL` host is selected from the local route toward the requesting client.
+- If the advertised HTTP listener is wildcard-bound, discovery/SSDP select the advertised host from the local route toward the requester.
+- If the advertised HTTP listener is explicitly bound to a host, discovery/SSDP preserve that configured host instead of substituting a route-selected interface address.
+- For HTTP responses such as `/discover.json` and `/upnp/device.xml`, forwarded host/scheme headers are honored only when the immediate peer is trusted via `RATE_LIMIT_TRUSTED_PROXIES`; otherwise direct request host/scheme values are used.
 - If `UPNP_ENABLED=true`, the service also listens for SSDP `M-SEARCH` on UDP `1900` and responds for:
   - `ssdp:all`
   - `upnp:rootdevice`
@@ -38,6 +40,11 @@
 - `POST /upnp/control/connection-manager` and `POST /upnp/control/content-directory` expose a bounded read-only SOAP action subset for interoperability:
   - `ConnectionManager`: `GetProtocolInfo`, `GetCurrentConnectionIDs`, `GetCurrentConnectionInfo`
   - `ContentDirectory`: `GetSearchCapabilities`, `GetSortCapabilities`, `GetSystemUpdateID`, `Browse`
+- UPnP device descriptions intentionally omit `eventSubURL`, and SCPD state variables are marked non-evented because GENA `SUBSCRIBE` / `UNSUBSCRIBE` is not implemented.
+- `ContentDirectory` capability probes are compatibility-only:
+  - `GetSearchCapabilities` returns an empty `SearchCaps` string
+  - `GetSortCapabilities` returns an empty `SortCaps` string
+  - `Browse` accepts `SortCriteria` for compatibility but does not apply server-side sorting
 
 ### mDNS / Avahi
 
@@ -71,6 +78,7 @@ Notes:
 - HDHomeRun lineup endpoints (`/lineup.json`, `/lineup.xml`, `/lineup.m3u`) accept `?show=demo` and return an empty lineup for compatibility with HDHomeRun demo probing behavior.
 - HDHomeRun endpoints set `Connection: close` on responses to match physical-device behavior. Clients that poll metadata endpoints frequently should expect one TCP connection per request instead of keepalive reuse.
 - Unsupported or invalid UPnP SOAP actions return protocol-valid SOAP faults (instead of HTTP redirects).
+- No `/upnp/event/*` subscription endpoints are exposed; callers should not expect UPnP event notifications.
 
 ## Admin UI and Admin API
 
@@ -123,9 +131,9 @@ All routes below are protected by Basic Auth when `ADMIN_AUTH` is configured.
 | `POST` | `/api/admin/jobs/auto-prioritize/cache/clear` | Clear cached stream metrics used by auto-prioritize |
 | `GET` | `/api/admin/jobs/{runID}` | Fetch one job run (`running`, `success`, `error`, `canceled`) |
 | `GET` | `/api/admin/jobs?name=dvr_lineup_sync&limit=20&offset=0` | List recent job runs by optional name filter (`playlist_sync`, `auto_prioritize`, `dvr_lineup_sync`) |
-| `GET` | `/api/admin/dvr` | Current DVR integration config, cached lineups, and last sync summary |
-| `PUT` | `/api/admin/dvr` | Update DVR config (`active_providers`, per-provider base URLs, default lineup, and sync schedule/mode). Primary provider is channels-only for sync/mapping workflows (`provider` must resolve to `channels`; non-channels values are rejected). Jellyfin supports optional `jellyfin_tuner_host_id` and write-only `jellyfin_api_token` inputs for post-sync reload fan-out. Legacy `base_url` remains supported as a channels base URL alias. |
-| `POST` | `/api/admin/dvr/test` | Verify DVR provider connectivity and device-channel visibility |
+| `GET` | `/api/admin/dvr` | Current DVR integration config, cached lineups (cleared after successful config writes), last forward-sync summary, and last reverse-sync summary |
+| `PUT` | `/api/admin/dvr` | Update DVR config (`active_providers`, per-provider base URLs, default lineup, and sync schedule/mode). Primary provider is channels-only for sync/mapping workflows (`provider` must resolve to `channels`; non-channels values are rejected). Jellyfin supports optional `jellyfin_tuner_host_id` and write-only `jellyfin_api_token` inputs for post-sync reload fan-out. Legacy `base_url` remains supported as a channels base URL alias. Successful writes clear the cached lineup snapshot so stale provider data is not reused. |
+| `POST` | `/api/admin/dvr/test` | Verify DVR provider connectivity; defaults to all active providers and accepts optional provider scoping via query/body |
 | `GET` | `/api/admin/dvr/lineups?refresh=1` | List DVR lineups (optional provider refresh) |
 | `POST` | `/api/admin/dvr/sync` | Run forward sync (hdhriptv mapping to DVR custom lineup patch). Optional JSON body (`dry_run`, optional `include_dynamic`); empty body is accepted and defaults to `dry_run=false`, `include_dynamic=false`. Execution is detached from initiating request cancellation and bounded by an internal timeout budget (`2m` default). |
 | `POST` | `/api/admin/dvr/reverse-sync` | Run reverse sync (provider custom mapping into hdhriptv channel mappings). Optional JSON body (`dry_run`, optional `lineup_id`, optional `include_dynamic`); empty body is accepted. Execution is detached from initiating request cancellation and bounded by an internal timeout budget (`2m` default). |
@@ -309,15 +317,29 @@ Validation error responses:
   - `include_dynamic` (`1`, `true`, `yes`, `on`) to include dynamic generated channels.
   - `limit`/`offset` paging controls with strict integer parsing.
     - `limit` defaults to `200`; explicit `limit=0` normalizes to the same bounded default.
-    - `limit` clamps at `1000`.
-    - `offset` defaults to `0`.
-    - negative or non-integer `limit`/`offset` values return HTTP `400`.
+  - `limit` clamps at `1000`.
+  - `offset` defaults to `0`.
+  - negative or non-integer `limit`/`offset` values return HTTP `400`.
   - default behavior excludes dynamic generated channels.
   Response payload includes `mappings`, `total`, `limit`, `offset`, and echoes applied filters as `enabled_only` and `include_dynamic`.
+  Malformed `enabled_only` or `include_dynamic` values return HTTP `400`.
 
 ### DVR Lineups (`GET /api/admin/dvr/lineups`)
 
-- `GET /api/admin/dvr/lineups` accepts optional `refresh` (`1`, `true`, `yes`, `on`) to force a provider lineup refresh; response payload echoes the applied boolean as `refresh`.
+- `GET /api/admin/dvr/lineups` accepts optional `refresh` (`1`, `true`, `yes`, `on`, `0`, `false`, `no`, `off`) to control provider lineup refresh; response payload echoes the applied boolean as `refresh`.
+- malformed `refresh` values return HTTP `400`.
+
+### DVR Connection Test (`POST /api/admin/dvr/test`)
+
+- `POST /api/admin/dvr/test` accepts optional provider scoping via either:
+  - query string: `?provider=channels` or `?provider=jellyfin`
+  - JSON body: `{"provider":"channels"}` / `{"provider":"jellyfin"}` or `{"all_providers":true}`
+- when no provider scope is supplied, the handler defaults to `all_providers=true` and tests the current configured `active_providers`; if no providers are configured, the route returns HTTP `400`
+- response fields always include `reachable`, `provider`, and `base_url`
+- Channels provider results also include `device_channel_count`, `filtered_channel_count`, `hdhr_device_id`, and `hdhr_device_filter_active`
+- Jellyfin provider results also include `selected_tuner_host_id` and `tuner_host_count`; this is a preflight-only validation of base URL, token, HDHR device visibility, and tuner-host selection, and does not trigger Jellyfin lineup refresh side effects
+- when multiple providers are tested, the top-level payload also includes `providers` with one result object per tested provider
+- malformed JSON bodies and unsupported provider values return HTTP `400`
 
 ### DVR Sync Endpoints
 
@@ -329,7 +351,8 @@ DVR sync routes parse optional JSON payloads using empty-body-tolerant decoding:
 - Empty body requests (including `Transfer-Encoding: chunked` with no payload bytes) are accepted and use default request values.
 - Malformed JSON payloads return HTTP `400`.
 - `include_dynamic` defaults to `false` on sync and reverse-sync APIs.
-- execution is detached from request cancellation after handler admission, and each run is bounded by an internal timeout budget (`2m` default).
+- bulk reverse sync stages mapping writes and commits them transactionally; persistence failures return an error without partial local mapping updates
+- execution is detached from request cancellation after handler admission, each run is bounded by an internal timeout budget (`2m` default), and admitted detached DVR work is canceled during admin-handler shutdown before `Close()` returns
 
 ### Channel Create/Update Dynamic Rules
 
@@ -346,6 +369,18 @@ DVR sync routes parse optional JSON payloads using empty-body-tolerant decoding:
     - token operators (`|`/`OR`, `-term`/`!term`) are only applied when `search_regex=false`.
     - invalid regex inputs are rejected with HTTP `400` before persistence.
   - create/update responses include additive `search_warning` metadata for `dynamic_rule.search_query`, using the same warning fields as `/api/items`.
+
+### Quality Floor Overrides
+
+- `PATCH /api/channels/{channelID}` accepts an optional `quality_floor` object; when present it replaces the channel's floor (an empty object clears back to global inheritance):
+  - `min_bitrate_bps` (`int`, optional; sustained bitrate floor in bits/second)
+  - `min_resolution` (`int`, optional; minimum video height in pixels)
+  - `min_fps` (`number`, optional; minimum frame rate)
+  - omitted fields inherit the global `QUALITY_FLOOR_*` defaults; an explicit `0` disables that floor at this level.
+  - negative values are rejected with HTTP `400`.
+- `POST /api/dynamic-channels` and `PATCH /api/dynamic-channels/{queryID}` accept the same optional `quality_floor`; on update an omitted `quality_floor` leaves the block floor unchanged, while an empty object clears it. The block floor is propagated to every generated channel on the next dynamic sync.
+- Channel list/detail responses include `quality_floor` when set (`null` means inherit global).
+- A source measuring below the resolved floor triggers quality-floor recovery (`recovery_reason=quality_floor`), which demotes the source in health ranking before failover reselection.
 
 ### Dynamic Channel Blocks
 
@@ -403,6 +438,7 @@ DVR sync routes parse optional JSON payloads using empty-body-tolerant decoding:
 - `PUT /api/admin/automation` and `PUT /api/admin/dvr` are serialized under a shared admin-config mutation lock to prevent concurrent rollback clobber between automation and DVR config updates.
 - `PUT /api/admin/automation` validates cron only for enabled schedules, then applies persistence/runtime reload/rollback under a detached `30s` mutation context (`context.WithTimeout(context.WithoutCancel(...))`) so client disconnects do not cancel in-flight apply or rollback work.
   - Scheduler/timezone/analyzer setting runtime-apply failures are rolled back to the previous persisted settings.
+  - Successful changes to probe-affecting analyzer settings (`probe_timeout_ms`, `analyzeduration_us`, `probesize_bytes`, `bitrate_mode`, `sample_seconds`) automatically clear cached auto-prioritize metrics.
   - `playlist_sources` bulk mutations are persisted atomically first; if playlist-source runtime reload fails afterwards, the response returns the explicit eventual-consistency contract (`playlist_source_runtime_apply_failed`) and persisted source changes remain in effect for subsequent retries.
 - `PUT /api/admin/dvr` validates enabled sync cron before persisting config. If scheduler apply fails after persistence, the previous DVR config is restored and the response reports rollback outcome.
 
@@ -542,7 +578,7 @@ Example DVR sync response:
 
 ## Auth Behavior
 
-- `ADMIN_AUTH` empty: `/ui/*` and `/api/*` are open.
+- `ADMIN_AUTH` empty: `/ui/*` and `/api/*` are open only when all HTTP listeners are loopback-only or when `ALLOW_OPEN_ADMIN=true` is explicitly set for insecure compatibility.
 - `ADMIN_AUTH` malformed (not `user:pass`): `/ui/*` and `/api/*` return HTTP `500`.
 
 ## Common Response Codes

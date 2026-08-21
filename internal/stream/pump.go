@@ -21,6 +21,9 @@ type PumpConfig struct {
 	ReadBufferBytes      int
 	PublishFlushInterval time.Duration
 	TSAlign188           bool
+	LeaveSourceOpen      bool
+	CloseTimeout         time.Duration
+	WaitForSourceClose   bool
 }
 
 // PumpStats exposes byte-flow telemetry used by stall detection.
@@ -50,6 +53,9 @@ type Pump struct {
 	readBufBytes        int
 	flushInterval       time.Duration
 	tsAlign188          bool
+	leaveSourceOpen     bool
+	closeTimeout        time.Duration
+	waitForSourceClose  bool
 
 	nowFn func() time.Time
 
@@ -75,13 +81,20 @@ func NewPump(cfg PumpConfig, publisher ChunkPublisher) *Pump {
 	if flushInterval <= 0 {
 		flushInterval = defaultPumpFlushInterval
 	}
+	closeTimeout := cfg.CloseTimeout
+	if closeTimeout <= 0 {
+		closeTimeout = boundedCloseTimeout
+	}
 
 	pump := &Pump{
-		publisher:     publisher,
-		chunkBytes:    chunkBytes,
-		readBufBytes:  readBufBytes,
-		flushInterval: flushInterval,
-		tsAlign188:    cfg.TSAlign188,
+		publisher:          publisher,
+		chunkBytes:         chunkBytes,
+		readBufBytes:       readBufBytes,
+		flushInterval:      flushInterval,
+		tsAlign188:         cfg.TSAlign188,
+		leaveSourceOpen:    cfg.LeaveSourceOpen,
+		closeTimeout:       closeTimeout,
+		waitForSourceClose: cfg.WaitForSourceClose,
 		nowFn: func() time.Time {
 			return time.Now().UTC()
 		},
@@ -100,7 +113,7 @@ func NewPump(cfg PumpConfig, publisher ChunkPublisher) *Pump {
 }
 
 // Run consumes producer output and publishes chunks until EOF or cancellation.
-func (p *Pump) Run(ctx context.Context, src io.ReadCloser) error {
+func (p *Pump) Run(ctx context.Context, src io.ReadCloser) (runErr error) {
 	if p == nil || p.publisher == nil {
 		return errors.New("pump publisher is not configured")
 	}
@@ -112,7 +125,18 @@ func (p *Pump) Run(ctx context.Context, src io.ReadCloser) error {
 	// bounded close so a blocked Close() does not stall pump completion and
 	// upstream lifecycle waiters (shared_session runCycle, recovery, shutdown).
 	defer func() {
-		go closeWithTimeout(src, boundedCloseTimeout)
+		if p.waitForSourceClose {
+			closeErr := closeWithTimeoutWait(src, p.closeTimeout)
+			closeErr = normalizeSlateAVCloseErrorForLifecycle(closeErr, ctx)
+			if closeErr != nil && runErr == nil {
+				runErr = &pumpSourceCloseError{err: closeErr}
+			}
+			return
+		}
+		if p.leaveSourceOpen {
+			return
+		}
+		go closeWithTimeout(src, p.closeTimeout)
 	}()
 
 	events := make(chan pumpReadEvent, 1)
@@ -217,6 +241,24 @@ func (p *Pump) Run(ctx context.Context, src io.ReadCloser) error {
 			return event.err
 		}
 	}
+}
+
+type pumpSourceCloseError struct {
+	err error
+}
+
+func (e *pumpSourceCloseError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e *pumpSourceCloseError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
 }
 
 // Stats returns the latest telemetry snapshot.

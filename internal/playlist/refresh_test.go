@@ -2,88 +2,14 @@ package playlist
 
 import (
 	"context"
-	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
-func TestRefresherRefreshUsesStreamingPathWhenAvailable(t *testing.T) {
-	t.Parallel()
-
-	items := []Item{
-		{ItemKey: "src:1", Name: "One", Group: "News", StreamURL: "http://example.com/1.ts"},
-		{ItemKey: "src:2", Name: "Two", Group: "News", StreamURL: "http://example.com/2.ts"},
-		{ItemKey: "src:3", Name: "Three", Group: "News", StreamURL: "http://example.com/3.ts"},
-	}
-	fetcher := &fakeStreamingFetcher{items: items}
-	store := &fakeStreamingStore{}
-
-	refresher := NewRefresher(fetcher, store)
-	count, err := refresher.Refresh(context.Background(), "http://example.com/playlist.m3u")
-	if err != nil {
-		t.Fatalf("Refresh() error = %v", err)
-	}
-	if count != len(items) {
-		t.Fatalf("Refresh() count = %d, want %d", count, len(items))
-	}
-	if fetcher.streamCalls != 1 {
-		t.Fatalf("stream FetchAndParseEach calls = %d, want 1", fetcher.streamCalls)
-	}
-	if fetcher.legacyCalls != 0 {
-		t.Fatalf("legacy FetchAndParse calls = %d, want 0", fetcher.legacyCalls)
-	}
-	if store.streamCalls != 1 {
-		t.Fatalf("stream UpsertPlaylistItemsStream calls = %d, want 1", store.streamCalls)
-	}
-	if store.legacyCalls != 0 {
-		t.Fatalf("legacy UpsertPlaylistItems calls = %d, want 0", store.legacyCalls)
-	}
-	if len(store.seen) != len(items) {
-		t.Fatalf("streamed item count = %d, want %d", len(store.seen), len(items))
-	}
-}
-
-func TestRefresherRefreshFallsBackToLegacyPath(t *testing.T) {
-	t.Parallel()
-
-	items := []Item{
-		{ItemKey: "src:1", Name: "One", Group: "News", StreamURL: "http://example.com/1.ts"},
-		{ItemKey: "src:2", Name: "Two", Group: "News", StreamURL: "http://example.com/2.ts"},
-	}
-	fetcher := &fakeFetcher{items: items}
-	store := &fakeStore{}
-
-	refresher := NewRefresher(fetcher, store)
-	count, err := refresher.Refresh(context.Background(), "http://example.com/playlist.m3u")
-	if err != nil {
-		t.Fatalf("Refresh() error = %v", err)
-	}
-	if count != len(items) {
-		t.Fatalf("Refresh() count = %d, want %d", count, len(items))
-	}
-	if fetcher.calls != 1 {
-		t.Fatalf("FetchAndParse calls = %d, want 1", fetcher.calls)
-	}
-	if store.calls != 1 {
-		t.Fatalf("UpsertPlaylistItems calls = %d, want 1", store.calls)
-	}
-}
-
-func TestRefresherRefreshStreamingError(t *testing.T) {
-	t.Parallel()
-
-	wantErr := errors.New("stream write failed")
-	refresher := NewRefresher(
-		&fakeStreamingFetcher{items: []Item{{ItemKey: "src:1", StreamURL: "http://example.com/1.ts"}}},
-		&fakeStreamingStore{streamErr: wantErr},
-	)
-	_, err := refresher.Refresh(context.Background(), "http://example.com/playlist.m3u")
-	if !errors.Is(err, wantErr) {
-		t.Fatalf("Refresh() error = %v, want %v", err, wantErr)
-	}
-}
-
-func TestRefresherRefreshForSourceUsesStreamingNamespacedKeys(t *testing.T) {
+func TestRefresherRefreshForSourceBuffersBeforeSourceUpsert(t *testing.T) {
 	t.Parallel()
 
 	items := []Item{
@@ -96,8 +22,8 @@ func TestRefresherRefreshForSourceUsesStreamingNamespacedKeys(t *testing.T) {
 		Name:        "Backup",
 		PlaylistURL: "http://example.com/playlist.m3u",
 	}
-	fetcher := &fakeStreamingFetcher{items: items}
-	store := &fakeStreamingStore{}
+	fetcher := &fakeFetcher{items: items}
+	store := &fakeStore{}
 
 	refresher := NewRefresher(fetcher, store)
 	count, err := refresher.RefreshForSource(context.Background(), source)
@@ -107,17 +33,57 @@ func TestRefresherRefreshForSourceUsesStreamingNamespacedKeys(t *testing.T) {
 	if count != len(items) {
 		t.Fatalf("RefreshForSource() count = %d, want %d", count, len(items))
 	}
-	if store.streamSourceCalls != 1 {
-		t.Fatalf("UpsertPlaylistItemsStreamForSource calls = %d, want 1", store.streamSourceCalls)
+	if fetcher.calls != 1 {
+		t.Fatalf("FetchAndParse calls = %d, want 1", fetcher.calls)
 	}
-	if store.streamSourceID != source.SourceID {
-		t.Fatalf("stream source_id = %d, want %d", store.streamSourceID, source.SourceID)
+	if store.sourceCalls != 1 {
+		t.Fatalf("UpsertPlaylistItemsForSource calls = %d, want 1", store.sourceCalls)
+	}
+	if store.sourceID != source.SourceID {
+		t.Fatalf("source_id = %d, want %d", store.sourceID, source.SourceID)
 	}
 	if got, want := store.seen[0].ItemKey, "ps:a1b2c3d4:src:alpha"; got != want {
 		t.Fatalf("first namespaced item_key = %q, want %q", got, want)
 	}
 	if got, want := store.seen[1].ItemKey, "ps:a1b2c3d4:src:beta"; got != want {
 		t.Fatalf("second namespaced item_key = %q, want %q", got, want)
+	}
+}
+
+func TestRefresherRefreshForSourceSlowUpsertDoesNotConsumeHTTPBodyTimeout(t *testing.T) {
+	t.Parallel()
+
+	const (
+		bodyReadTimeout = 50 * time.Millisecond
+		upsertDelay     = 200 * time.Millisecond
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:-1,News\nhttp://example.com/news.ts\n"))
+	}))
+	defer server.Close()
+
+	client := server.Client()
+	client.Timeout = bodyReadTimeout
+	store := &fakeStore{delay: upsertDelay}
+	refresher := NewRefresher(mustNewManager(t, client, DefaultMaxResponseBytes), store)
+	startedAt := time.Now()
+	count, err := refresher.RefreshForSource(context.Background(), PlaylistSource{
+		SourceID:    1,
+		SourceKey:   "primary",
+		Name:        "Primary",
+		PlaylistURL: server.URL,
+	})
+	if err != nil {
+		t.Fatalf("RefreshForSource() error after slow upsert = %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("RefreshForSource() count = %d, want 1", count)
+	}
+	if elapsed := time.Since(startedAt); elapsed < upsertDelay {
+		t.Fatalf("RefreshForSource() duration = %s, want at least slow upsert delay %s", elapsed, upsertDelay)
+	}
+	if store.sourceCalls != 1 {
+		t.Fatalf("UpsertPlaylistItemsForSource calls = %d, want 1", store.sourceCalls)
 	}
 }
 
@@ -188,6 +154,7 @@ type fakeStore struct {
 	err   error
 	calls int
 	seen  []Item
+	delay time.Duration
 
 	sourceCalls int
 	sourceID    int64
@@ -195,6 +162,9 @@ type fakeStore struct {
 
 func (s *fakeStore) UpsertPlaylistItems(_ context.Context, items []Item) error {
 	s.calls++
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
 	if s.err != nil {
 		return s.err
 	}
@@ -205,97 +175,12 @@ func (s *fakeStore) UpsertPlaylistItems(_ context.Context, items []Item) error {
 func (s *fakeStore) UpsertPlaylistItemsForSource(_ context.Context, sourceID int64, items []Item) error {
 	s.sourceCalls++
 	s.sourceID = sourceID
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
 	if s.err != nil {
 		return s.err
 	}
 	s.seen = append(s.seen[:0], items...)
 	return nil
-}
-
-type fakeStreamingFetcher struct {
-	items       []Item
-	streamErr   error
-	legacyErr   error
-	streamCalls int
-	legacyCalls int
-}
-
-func (f *fakeStreamingFetcher) FetchAndParse(ctx context.Context, playlistURL string) ([]Item, error) {
-	f.legacyCalls++
-	if f.legacyErr != nil {
-		return nil, f.legacyErr
-	}
-	out := make([]Item, 0, len(f.items))
-	_, err := f.FetchAndParseEach(ctx, playlistURL, func(item Item) error {
-		out = append(out, item)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (f *fakeStreamingFetcher) FetchAndParseEach(_ context.Context, _ string, onItem func(Item) error) (int, error) {
-	f.streamCalls++
-	if f.streamErr != nil {
-		return 0, f.streamErr
-	}
-	for i, item := range f.items {
-		if err := onItem(item); err != nil {
-			return i, err
-		}
-	}
-	return len(f.items), nil
-}
-
-type fakeStreamingStore struct {
-	seen        []Item
-	streamErr   error
-	legacyErr   error
-	streamCalls int
-	legacyCalls int
-
-	streamSourceCalls int
-	streamSourceID    int64
-}
-
-func (s *fakeStreamingStore) UpsertPlaylistItems(_ context.Context, _ []Item) error {
-	s.legacyCalls++
-	return s.legacyErr
-}
-
-func (s *fakeStreamingStore) UpsertPlaylistItemsStream(_ context.Context, stream ItemStream) (int, error) {
-	s.streamCalls++
-	if s.streamErr != nil {
-		return 0, s.streamErr
-	}
-	s.seen = s.seen[:0]
-	count := 0
-	if err := stream(func(item Item) error {
-		s.seen = append(s.seen, item)
-		count++
-		return nil
-	}); err != nil {
-		return count, err
-	}
-	return count, nil
-}
-
-func (s *fakeStreamingStore) UpsertPlaylistItemsStreamForSource(_ context.Context, sourceID int64, stream ItemStream) (int, error) {
-	s.streamSourceCalls++
-	s.streamSourceID = sourceID
-	if s.streamErr != nil {
-		return 0, s.streamErr
-	}
-	s.seen = s.seen[:0]
-	count := 0
-	if err := stream(func(item Item) error {
-		s.seen = append(s.seen, item)
-		count++
-		return nil
-	}); err != nil {
-		return count, err
-	}
-	return count, nil
 }

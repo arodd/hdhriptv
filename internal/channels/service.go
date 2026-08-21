@@ -28,10 +28,77 @@ type Channel struct {
 	DynamicQueryID int64             `json:"dynamic_query_id,omitempty"`
 	DynamicItemKey string            `json:"dynamic_item_key,omitempty"`
 	DynamicRule    DynamicSourceRule `json:"dynamic_rule"`
+	QualityFloor   *QualityFloor     `json:"quality_floor,omitempty"`
 	SourceTotal    int               `json:"source_total"`
 	SourceEnabled  int               `json:"source_enabled"`
 	SourceDynamic  int               `json:"source_dynamic"`
 	SourceManual   int               `json:"source_manual"`
+}
+
+// QualityFloor defines minimum source quality thresholds. Nil fields inherit
+// the next level up (dynamic block -> channel -> global); an explicit zero
+// disables that floor at this level.
+type QualityFloor struct {
+	MinBitrateBPS *int64   `json:"min_bitrate_bps,omitempty"`
+	MinResolution *int     `json:"min_resolution,omitempty"`
+	MinFPS        *float64 `json:"min_fps,omitempty"`
+}
+
+// Equal reports whether two floors resolve identically (nil equals nil and
+// nil equals an empty floor).
+func (q *QualityFloor) Equal(other *QualityFloor) bool {
+	if q == nil || other == nil {
+		return q == nil && (other == nil || other.IsEmpty())
+	}
+	if other.IsEmpty() && q.IsEmpty() {
+		return true
+	}
+	return equalInt64Ptr(q.MinBitrateBPS, other.MinBitrateBPS) &&
+		equalIntPtr(q.MinResolution, other.MinResolution) &&
+		equalFloat64Ptr(q.MinFPS, other.MinFPS)
+}
+
+// IsEmpty reports whether the floor sets no thresholds (pure inheritance).
+func (q *QualityFloor) IsEmpty() bool {
+	return q == nil || (q.MinBitrateBPS == nil && q.MinResolution == nil && q.MinFPS == nil)
+}
+
+func equalInt64Ptr(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func equalIntPtr(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func equalFloat64Ptr(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// ValidateQualityFloor rejects negative threshold values.
+func ValidateQualityFloor(floor *QualityFloor) error {
+	if floor == nil {
+		return nil
+	}
+	if floor.MinBitrateBPS != nil && *floor.MinBitrateBPS < 0 {
+		return errors.New("quality_floor.min_bitrate_bps must be zero or greater")
+	}
+	if floor.MinResolution != nil && *floor.MinResolution < 0 {
+		return errors.New("quality_floor.min_resolution must be zero or greater")
+	}
+	if floor.MinFPS != nil && *floor.MinFPS < 0 {
+		return errors.New("quality_floor.min_fps must be zero or greater")
+	}
+	return nil
 }
 
 // DynamicSourceRule defines one catalog-filter rule used to manage dynamic channel sources.
@@ -118,7 +185,7 @@ type Store interface {
 	ListChannelsPaged(ctx context.Context, enabledOnly bool, limit, offset int) ([]Channel, int, error)
 	ListLineupChannels(ctx context.Context) ([]Channel, error)
 	ReorderChannels(ctx context.Context, channelIDs []int64, startGuideNumber int) error
-	UpdateChannel(ctx context.Context, channelID int64, guideName *string, enabled *bool, dynamicRule *DynamicSourceRule) (Channel, error)
+	UpdateChannel(ctx context.Context, channelID int64, guideName *string, enabled *bool, dynamicRule *DynamicSourceRule, qualityFloor *QualityFloor) (Channel, error)
 	GetChannelByGuideNumber(ctx context.Context, guideNumber string) (Channel, error)
 	SyncDynamicChannelBlocks(ctx context.Context) (DynamicChannelSyncResult, error)
 	ListDynamicChannelQueries(ctx context.Context) ([]DynamicChannelQuery, error)
@@ -172,7 +239,7 @@ func NewService(store Store) *Service {
 }
 
 func NewServiceWithStartGuideNumber(store Store, startGuideNumber int) *Service {
-	if startGuideNumber < 1 || startGuideNumber >= DynamicGuideStart {
+	if err := ValidateTraditionalGuideStart(startGuideNumber); err != nil {
 		startGuideNumber = TraditionalGuideStart
 	}
 	return &Service{store: store, startGuideNumber: startGuideNumber}
@@ -237,7 +304,7 @@ func (s *Service) Reorder(ctx context.Context, channelIDs []int64) error {
 	return s.store.ReorderChannels(ctx, channelIDs, s.startGuideNumber)
 }
 
-func (s *Service) Update(ctx context.Context, channelID int64, guideName *string, enabled *bool, dynamicRule *DynamicSourceRule) (Channel, error) {
+func (s *Service) Update(ctx context.Context, channelID int64, guideName *string, enabled *bool, dynamicRule *DynamicSourceRule, qualityFloor *QualityFloor) (Channel, error) {
 	if s == nil || s.store == nil {
 		return Channel{}, errors.New("channels service is not configured")
 	}
@@ -255,10 +322,10 @@ func (s *Service) Update(ctx context.Context, channelID int64, guideName *string
 	if err != nil {
 		return Channel{}, err
 	}
-	if guideName == nil && enabled == nil && normalizedRule == nil {
+	if guideName == nil && enabled == nil && normalizedRule == nil && qualityFloor == nil {
 		return Channel{}, errors.New("at least one field must be provided")
 	}
-	return s.store.UpdateChannel(ctx, channelID, guideName, enabled, normalizedRule)
+	return s.store.UpdateChannel(ctx, channelID, guideName, enabled, normalizedRule, qualityFloor)
 }
 
 func (s *Service) GetByGuideNumber(ctx context.Context, guideNumber string) (Channel, error) {
@@ -696,13 +763,14 @@ func normalizeDynamicChannelQueryCreateInput(create DynamicChannelQueryCreate) (
 	groupNames := NormalizeGroupNames(create.GroupName, create.GroupNames)
 	sourceIDs := NormalizeSourceIDs(create.SourceIDs)
 	normalized := DynamicChannelQueryCreate{
-		Enabled:     create.Enabled,
-		Name:        strings.TrimSpace(create.Name),
-		GroupName:   GroupNameAlias(groupNames),
-		GroupNames:  groupNames,
-		SourceIDs:   sourceIDs,
-		SearchQuery: strings.TrimSpace(create.SearchQuery),
-		SearchRegex: create.SearchRegex,
+		Enabled:      create.Enabled,
+		Name:         strings.TrimSpace(create.Name),
+		GroupName:    GroupNameAlias(groupNames),
+		GroupNames:   groupNames,
+		SourceIDs:    sourceIDs,
+		SearchQuery:  strings.TrimSpace(create.SearchQuery),
+		SearchRegex:  create.SearchRegex,
+		QualityFloor: create.QualityFloor,
 	}
 	return normalized, nil
 }
@@ -745,7 +813,13 @@ func normalizeDynamicChannelQueryUpdateInput(update DynamicChannelQueryUpdate) (
 		value := *update.SearchRegex
 		normalized.SearchRegex = &value
 	}
-	if normalized.Enabled == nil && normalized.Name == nil && normalized.GroupName == nil && normalized.GroupNames == nil && normalized.SourceIDs == nil && normalized.SearchQuery == nil && normalized.SearchRegex == nil {
+	if update.QualityFloor != nil {
+		if err := ValidateQualityFloor(update.QualityFloor); err != nil {
+			return DynamicChannelQueryUpdate{}, err
+		}
+		normalized.QualityFloor = update.QualityFloor
+	}
+	if normalized.Enabled == nil && normalized.Name == nil && normalized.GroupName == nil && normalized.GroupNames == nil && normalized.SourceIDs == nil && normalized.SearchQuery == nil && normalized.SearchRegex == nil && normalized.QualityFloor == nil {
 		return DynamicChannelQueryUpdate{}, errors.New("at least one field must be provided")
 	}
 	return normalized, nil

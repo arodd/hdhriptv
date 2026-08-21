@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -33,13 +34,19 @@ const (
 	recoveryFillerModeNull = "null"
 	recoveryFillerModePSI  = "psi"
 
+	recoveryFillerGraceModeNone = "none"
+
+	defaultSharedRecoveryFillerGraceMode = recoveryFillerModeNull
+
 	recoveryTransitionStrategyDefault = "default"
 
 	defaultSharedStallDetect               = 4 * time.Second
+	defaultSharedStallFailoverGrace        = 4 * time.Second
 	defaultSharedStallHardDeadline         = 32 * time.Second
 	defaultSharedStallPolicy               = stallPolicyFailoverSource
 	defaultSharedStallMaxFailoversPerTry   = 3
 	defaultSharedCycleFailureMinHealth     = 20 * time.Second
+	defaultSharedSourceProfileFreshness    = 24 * time.Hour
 	defaultSharedSubscriberJoinLagBytes    = 2 * 1024 * 1024
 	defaultSharedSlowClientPolicy          = slowClientPolicyDisconnect
 	defaultSharedSubscriberMaxBlockedWrite = 6 * time.Second
@@ -96,12 +103,10 @@ const (
 	providerOverlimitScopeDefault        = "global"
 	providerOverlimitScopeSourcePrefix   = "source:"
 	providerOverlimitScopeStateLimit     = 256
+	profileProbeScopeStateLimit          = 256
+	profileProbeOverflowShardCount       = 16
 	recoveryFallbackReasonNoAlternates   = "no_alternate_sources"
 	recoveryModeRestartSameFallback      = "restart_same_fallback"
-	profileProbeRecoveryDelayMin         = 100 * time.Millisecond
-	profileProbeRecoveryDelayMax         = 5 * time.Second
-	profileProbeRestartCooldownMin       = 100 * time.Millisecond
-	profileProbeRestartCooldownMax       = 2 * time.Second
 
 	subscriberRemovalReasonHTTPContextCanceled = "http_context_canceled"
 	subscriberRemovalReasonSlowClientLagged    = "slow_client_lagged"
@@ -179,6 +184,54 @@ var (
 		Help:    "Duration of shared-session source read pauses that exceeded the minimum duration threshold.",
 		Buckets: []float64{0.25, 0.5, 1, 2, 4, 8, 16},
 	}, []string{"reason", "playlist_source"})
+	streamSoftGapsMetric = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "stream_soft_gaps_total",
+		Help: "Total number of shared-session soft gaps by terminal outcome.",
+	}, []string{"outcome"})
+	streamSoftGapSecondsMetric = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "stream_soft_gap_seconds",
+		Help:    "Duration of completed shared-session soft gaps.",
+		Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 3, 4, 6, 8, 12, 20, 30},
+	})
+	streamHardRecoveriesMetric = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "stream_hard_recoveries_total",
+		Help: "Total number of shared-session hard recoveries by first-selection phase and bounded reason.",
+	}, []string{"phase", "reason"})
+	streamSourceProbationMetric = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "stream_source_probation_total",
+		Help: "Total number of source-selection probation outcomes.",
+	}, []string{"outcome"})
+	streamSourceProbationSecondsMetric = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "stream_source_probation_seconds",
+		Help:    "Duration of completed source-selection probation windows.",
+		Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 12, 20, 30, 45, 60, 120},
+	})
+	streamProfileProbeMetric = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "stream_profile_probe_total",
+		Help: "Total number of post-probation stream profile probes by bounded result class.",
+	}, []string{"result"})
+	streamProfileProbeSecondsMetric = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "stream_profile_probe_seconds",
+		Help:    "Duration of post-probation stream profile probes.",
+		Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 12},
+	})
+	streamProfileProbeScopeOverflowMetric = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "stream_profile_probe_scope_overflow_total",
+		Help: "Total number of profile probes assigned to bounded overflow shards because every cached provider scope was active.",
+	})
+	streamStartupAdmissionMetric = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "stream_startup_admission_total",
+		Help: "Total number of source startup admission attempts by phase, random-access requirement, and bounded outcome.",
+	}, []string{"phase", "random_access", "outcome"})
+	streamStartupAdmissionSecondsMetric = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "stream_startup_admission_seconds",
+		Help:    "Duration of source startup admission attempts by phase.",
+		Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 12, 20, 32},
+	}, []string{"phase"})
+	streamSubscriberDisconnectMetric = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "stream_subscriber_disconnects_total",
+		Help: "Total number of shared-session subscriber disconnects by bounded stream phase and reason.",
+	}, []string{"phase", "reason"})
 )
 
 var errPumpStallDetected = errors.New("stream pump stall detected")
@@ -186,6 +239,44 @@ var errSourceEnded = errors.New("source stream ended")
 var errManualRecoveryRequested = errors.New("manual recovery requested")
 var errRecoveryKeepaliveOverproduction = errors.New("recovery keepalive output exceeded realtime envelope")
 var errRecoveryAbortedNoSubscribers = errors.New("recovery aborted without subscribers")
+
+type softGapState uint8
+
+const (
+	softGapInactive softGapState = iota
+	softGapActive
+	softGapResuming
+	softGapEscalated
+	softGapHardRecovery
+)
+
+type softGapSnapshot struct {
+	Generation          uint64
+	SelectionGeneration uint64
+	StartedAt           time.Time
+	LastLivePublishedAt time.Time
+	LivePublishGap      time.Duration
+	SourceReadGap       time.Duration
+	StopHeartbeat       func(...bool)
+	HeartbeatGraceMode  bool
+	Resume              *softGapResumeSignal
+	State               softGapState
+	EscalationOutcome   string
+	EscalationReason    string
+	EscalatedAt         time.Time
+	SelfRecoveredCount  int64
+	EscalatedCount      int64
+	EndedCount          int64
+}
+
+type softGapStatusSnapshot struct {
+	Generation         uint64
+	StartedAt          time.Time
+	State              softGapState
+	SelfRecoveredCount int64
+	EscalatedCount     int64
+	EndedCount         int64
+}
 
 type streamDrainStats struct {
 	OK             uint64
@@ -531,16 +622,23 @@ type SessionManagerConfig struct {
 	BufferTSAlign188           bool
 
 	StallDetect               time.Duration
+	StallFailoverGrace        time.Duration
 	StallHardDeadline         time.Duration
 	StallPolicy               string
 	StallMaxFailoversPerStall int
 	CycleFailureMinHealth     time.Duration
+	SourceProfileFreshness    time.Duration
 
 	RecoveryFillerEnabled     bool
 	RecoveryFillerMode        string
+	RecoveryFillerGraceMode   string
 	RecoveryFillerInterval    time.Duration
 	RecoveryFillerText        string
 	RecoveryFillerEnableAudio bool
+
+	QualityFloorMinBitrateBPS int64
+	QualityFloorMinResolution int
+	QualityFloorMinFPS        float64
 
 	SubscriberJoinLagBytes        int
 	SubscriberSlowClientPolicy    string
@@ -589,18 +687,25 @@ type sessionManagerConfig struct {
 	bufferTSAlign188  bool
 
 	stallDetect             time.Duration
+	stallFailoverGrace      time.Duration
 	stallHardDeadline       time.Duration
 	stallPolicy             string
 	stallMaxFailoversPerTry int
 	cycleFailureMinHealth   time.Duration
+	sourceProfileFreshness  time.Duration
 
 	recoveryFillerEnabled     bool
 	recoveryFillerMode        string
+	recoveryFillerGraceMode   string
 	recoveryFillerInterval    time.Duration
 	recoveryTransitionMode    string
 	recoveryFillerText        string
 	recoveryFillerEnableAudio bool
 	recoverySlateAVFactory    slateAVProducerFactory
+
+	qualityFloorMinBitrateBPS int64
+	qualityFloorMinResolution int
+	qualityFloorMinFPS        float64
 
 	subscriberJoinLagBytes        int
 	subscriberSlowPolicy          string
@@ -616,6 +721,7 @@ type sessionManagerConfig struct {
 
 // SharedSessionStats reports per-channel shared-session state for diagnostics.
 type SharedSessionStats struct {
+	SessionID                               uint64
 	TunerID                                 int
 	PlaylistSourceID                        int64
 	PlaylistSourceName                      string
@@ -624,6 +730,13 @@ type SharedSessionStats struct {
 	GuideNumber                             string
 	GuideName                               string
 	SourceID                                int64
+	SourceSelectionGeneration               uint64
+	SourceProbationary                      bool
+	SourceProbationStartedAt                time.Time
+	SourceProbationHealthySince             time.Time
+	SourceProbationTarget                   string
+	SourceProbationGraduatedAt              time.Time
+	SourceProbationOutcome                  string
 	SourceItemKey                           string
 	SourceStreamURL                         string
 	SourceStartupProbeRawBytes              int
@@ -666,6 +779,12 @@ type SharedSessionStats struct {
 	SubscriberWriteBlockedDurationUS        uint64
 	SubscriberWriteBlockedDurationMS        uint64
 	StallCount                              int64
+	SoftGapActive                           bool
+	SoftGapGeneration                       uint64
+	SoftGapStartedAt                        time.Time
+	SoftGapSelfRecoveredCount               int64
+	SoftGapEscalatedCount                   int64
+	SoftGapEndedCount                       int64
 	RecoveryCycle                           int64
 	RecoveryReason                          string
 	RecoveryTransitionMode                  string
@@ -749,6 +868,10 @@ type SharedSessionHistory struct {
 
 // SharedSessionSourceHistory reports one source-selection window for a shared session.
 type SharedSessionSourceHistory struct {
+	SelectionGeneration            uint64    `json:"selection_generation,omitempty"`
+	ProbationStartedAt             time.Time `json:"probation_started_at,omitempty"`
+	ProbationGraduatedAt           time.Time `json:"probation_graduated_at,omitempty"`
+	ProbationOutcome               string    `json:"probation_outcome,omitempty"`
 	SourceID                       int64     `json:"source_id,omitempty"`
 	ItemKey                        string    `json:"item_key,omitempty"`
 	StreamURL                      string    `json:"stream_url,omitempty"`
@@ -816,6 +939,12 @@ type SessionManager struct {
 
 	overlimitMu             sync.Mutex
 	providerCooldownByScope map[string]providerOverlimitScopeState
+
+	profileProbeMu             sync.Mutex
+	profileProbeCalls          map[string]*streamProfileProbeCall
+	profileProbeScopeSem       map[string]*streamProfileProbeScopeState
+	profileProbeIdleScopes     *list.List
+	profileProbeOverflowShards []*streamProfileProbeScopeState
 }
 
 type sessionCreateWait struct {
@@ -829,6 +958,37 @@ type providerOverlimitScopeState struct {
 	until       time.Time
 	lastTouched time.Time
 	armCount    uint32
+}
+
+type streamProfileProbeCall struct {
+	done    chan struct{}
+	profile streamProfile
+	err     error
+}
+
+type streamProfileProbeScopeState struct {
+	sem         chan struct{}
+	refs        int
+	lastTouched time.Time
+	scope       string
+	idleElement *list.Element
+	overflow    bool
+}
+
+type softGapResumeSignal struct {
+	done chan struct{}
+	once sync.Once
+}
+
+func newSoftGapResumeSignal() *softGapResumeSignal {
+	return &softGapResumeSignal{done: make(chan struct{})}
+}
+
+func (s *softGapResumeSignal) complete() {
+	if s == nil {
+		return
+	}
+	s.once.Do(func() { close(s.done) })
 }
 
 type singleSourceLookupProvider interface {
@@ -879,6 +1039,16 @@ type sharedRuntimeSession struct {
 	closed                             bool
 	lastErr                            error
 	sourceID                           int64
+	sourceStartupAttemptID             uint64
+	sourceSelectionGeneration          uint64
+	sourceProbationGeneration          uint64
+	sourceProbationStartedAt           time.Time
+	sourceProbationHealthySince        time.Time
+	sourceProbationBytesBase           int64
+	sourceProbationChunksBase          int64
+	sourceProbationGraduatedAt         time.Time
+	sourceProbationOutcome             string
+	sourceProbationCompleted           bool
 	sourceItemKey                      string
 	sourceStreamURL                    string
 	sourceStartupProbeRawBytes         int
@@ -898,6 +1068,7 @@ type sharedRuntimeSession struct {
 	sourceStartupRetryReason           string
 	sourceSelectBytesBase              int64
 	sourceProfile                      streamProfile
+	sourceProfileLastProbeAt           time.Time
 	producer                           string
 	sourceSelects                      int64
 	lastSourceSelectedAt               time.Time
@@ -985,6 +1156,10 @@ type sharedRuntimeSession struct {
 	historySubscribersTruncated int64
 	historySubscriberIndex      map[uint64]int
 	closedAt                    time.Time
+
+	softGapMu   sync.Mutex
+	softGap     softGapSnapshot
+	softGapView atomic.Pointer[softGapStatusSnapshot]
 }
 
 type streamSessionReadCloser struct {
@@ -1050,7 +1225,22 @@ func NewSessionManager(cfg SessionManagerConfig, tuners tunerUsage, channelsProv
 		sessionHistory:               make([]SharedSessionHistory, 0, normalized.sessionHistoryLimit),
 		sourceHealthClearAfterByChan: make(map[int64]time.Time),
 		providerCooldownByScope:      make(map[string]providerOverlimitScopeState),
+		profileProbeCalls:            make(map[string]*streamProfileProbeCall),
+		profileProbeScopeSem:         make(map[string]*streamProfileProbeScopeState),
+		profileProbeIdleScopes:       list.New(),
+		profileProbeOverflowShards:   newProfileProbeOverflowShards(),
 	}
+}
+
+func newProfileProbeOverflowShards() []*streamProfileProbeScopeState {
+	shards := make([]*streamProfileProbeScopeState, profileProbeOverflowShardCount)
+	for i := range shards {
+		shards[i] = &streamProfileProbeScopeState{
+			sem:      make(chan struct{}, 1),
+			overflow: true,
+		}
+	}
+	return shards
 }
 
 func closedSignalChan() chan struct{} {
@@ -1762,10 +1952,17 @@ func (s *SessionSubscription) logSlowSkipEvent(
 	coalesced := s.slowSkipSkipped
 	s.slowSkipSkipped = 0
 	s.lastSlowSkipLog = now
+	s.session.mu.Lock()
+	sourceID := s.session.sourceID
+	selectionGeneration := s.session.sourceSelectionGeneration
+	s.session.mu.Unlock()
 
 	fields := []any{
+		"session_id", s.session.historySessionID,
 		"channel_id", s.session.channel.ChannelID,
 		"guide_number", strings.TrimSpace(s.session.channel.GuideNumber),
+		"source_id", sourceID,
+		"source_selection_generation", selectionGeneration,
 		"subscriber_id", s.subscriberID,
 		"client_addr", strings.TrimSpace(s.clientAddr),
 		"requested_seq", details.RequestedSeq,
@@ -2067,6 +2264,7 @@ func (m *SessionManager) logSessionState(
 
 	tunerID, sourceID, sessionStartedAt, subscribers := session.logState()
 	fields := []any{
+		"session_id", session.historySessionID,
 		"channel_id", channel.ChannelID,
 		"guide_number", channel.GuideNumber,
 		"guide_name", channel.GuideName,
@@ -2126,6 +2324,11 @@ func (m *SessionManager) newSession(channel channels.Channel, lease *Lease) *sha
 		historyCurrentSourceIdx:       -1,
 		historySubscriberIndex:        make(map[uint64]int),
 	}
+	// The session is not published yet, but use the normal writer helper so
+	// every production status read has a lock-free snapshot from birth.
+	session.softGapMu.Lock()
+	session.publishSoftGapStatusLocked()
+	session.softGapMu.Unlock()
 	session.publisher = &sessionChunkPublisher{session: session}
 	session.pump = NewPump(
 		PumpConfig{
@@ -2639,6 +2842,8 @@ func (s *sharedRuntimeSession) waitReady(ctx context.Context) error {
 func (s *sharedRuntimeSession) run() {
 	var terminalErr error
 	defer func() {
+		s.stopSoftGapForSessionEnd()
+		s.cancelSourceProbation()
 		s.finish(terminalErr)
 	}()
 
@@ -2651,11 +2856,13 @@ func (s *sharedRuntimeSession) run() {
 	if s.manager != nil && s.manager.logger != nil {
 		s.manager.logger.Info(
 			"shared session ready",
+			"session_id", s.historySessionID,
 			"channel_id", s.channel.ChannelID,
 			"guide_number", s.channel.GuideNumber,
 			"guide_name", s.channel.GuideName,
 			"tuner_id", s.tunerID(),
 			"source_id", source.SourceID,
+			"source_selection_generation", s.currentSourceSelectionGeneration(),
 			"session_started_at", s.startedAt,
 		)
 	}
@@ -2671,6 +2878,7 @@ func (s *sharedRuntimeSession) run() {
 			if s.manager != nil && s.manager.logger != nil {
 				s.manager.logger.Info(
 					"shared session skipped recovery while idle without subscribers",
+					"session_id", s.historySessionID,
 					"channel_id", s.channel.ChannelID,
 					"guide_number", s.channel.GuideNumber,
 					"source_id", currentSource.SourceID,
@@ -2689,6 +2897,18 @@ func (s *sharedRuntimeSession) run() {
 		_, syntheticManualRecovery := manualRecoveryReason(reason)
 
 		cycleEndedAt := time.Now().UTC()
+		persistedFailureReason := reason
+		if probationFailureReason, probationFailed := s.failSourceProbation(cycleEndedAt, reason, stallDetected); probationFailed {
+			persistedFailureReason = probationFailureReason
+		}
+		// Quality-floor recovery rides the manual-recovery trigger but is a
+		// measured source-quality failure, not a synthetic user signal: keep
+		// source-failure recording enabled so health ranking demotes the
+		// offending source on the failover pass.
+		if isQualityFloorManualRecovery(reason) {
+			syntheticManualRecovery = false
+			persistedFailureReason = fmt.Errorf("%s: source below configured quality floor", qualityFloorRecoveryReason)
+		}
 		sourceBytesPublished := s.sourceBytesPublishedSinceSelection()
 		sourceStartupProbe := s.currentSourceStartupProbeTelemetry()
 		sourceStartupProbeBytes := sourceStartupProbe.trimmedBytes
@@ -2710,10 +2930,11 @@ func (s *sharedRuntimeSession) run() {
 		// treated as transient for health scoring. Manual trigger recovery is a
 		// synthetic signal and should not mark source failure state.
 		if !syntheticManualRecovery {
-			s.recordSourceFailure(s.ctx, currentSource.SourceID, currentSource.StreamURL, reason, trackCycleFailure)
+			s.recordSourceFailure(s.ctx, currentSource.SourceID, currentSource.StreamURL, persistedFailureReason, trackCycleFailure)
 		}
 		if !trackCycleFailure && !syntheticManualRecovery && s.manager != nil && s.manager.logger != nil {
 			fields := []any{
+				"session_id", s.historySessionID,
 				"channel_id", s.channel.ChannelID,
 				"guide_number", s.channel.GuideNumber,
 				"source_id", currentSource.SourceID,
@@ -2747,7 +2968,9 @@ func (s *sharedRuntimeSession) run() {
 
 		s.setManualRecoveryInProgress(true)
 		recoveryReason := classifyRecoveryReason(reason, stallDetected)
+		s.recordHardRecoveryMetric(cycleEndedAt, recoveryReason)
 		recoveryCycle, sinceLastSelect, sameSourceReselectCount, lastSelectedAt := s.beginRecoveryCycle(recoveryReason)
+		stopHeartbeat := s.startOrReuseRecoveryHeartbeat(s.ctx)
 
 		recoverCtx := s.ctx
 		cancel := func() {}
@@ -2763,6 +2986,7 @@ func (s *sharedRuntimeSession) run() {
 			sinceLastSelect,
 		)
 		if pacingErr != nil {
+			stopHeartbeat(false)
 			cancel()
 			if errors.Is(pacingErr, errRecoveryAbortedNoSubscribers) {
 				terminalErr = nil
@@ -2792,10 +3016,12 @@ func (s *sharedRuntimeSession) run() {
 		)
 		if shouldLogRecovery && s.manager != nil && s.manager.logger != nil {
 			fields := []any{
+				"session_id", s.historySessionID,
 				"channel_id", s.channel.ChannelID,
 				"guide_number", s.channel.GuideNumber,
 				"tuner_id", s.tunerID(),
 				"source_id", currentSource.SourceID,
+				"source_selection_generation", s.currentSourceSelectionGeneration(),
 				"recovery_cycle", recoveryCycle,
 				"recovery_reason", recoveryReason,
 				"stall_detected", stallDetected,
@@ -2842,9 +3068,11 @@ func (s *sharedRuntimeSession) run() {
 			)
 			if s.manager != nil && s.manager.logger != nil {
 				fields := []any{
+					"session_id", s.historySessionID,
 					"channel_id", s.channel.ChannelID,
 					"guide_number", s.channel.GuideNumber,
 					"source_id", currentSource.SourceID,
+					"source_selection_generation", s.currentSourceSelectionGeneration(),
 					"recovery_cycle", recoveryCycle,
 					"recovery_reason", recoveryReason,
 					"recovery_burst_count", recoveryBurstCount,
@@ -2870,11 +3098,11 @@ func (s *sharedRuntimeSession) run() {
 				}
 				s.manager.logger.Warn("shared session recovery cycle budget exhausted", fields...)
 			}
+			stopHeartbeat(false)
 			cancel()
 			return
 		}
 
-		stopHeartbeat := s.startRecoveryHeartbeat(recoverCtx)
 		nextReader, nextSource, recoverErr := s.startRecoverySource(
 			recoverCtx,
 			currentSource,
@@ -2912,6 +3140,12 @@ func (s *sharedRuntimeSession) runCycle(reader io.ReadCloser) (error, bool) {
 		checkInterval = s.manager.cfg.stallDetect / 2
 		if checkInterval < 50*time.Millisecond {
 			checkInterval = 50 * time.Millisecond
+		}
+	}
+	if s.manager.cfg.stallFailoverGrace > 0 && s.manager.cfg.stallFailoverGrace < checkInterval {
+		checkInterval = s.manager.cfg.stallFailoverGrace / 2
+		if checkInterval < 25*time.Millisecond {
+			checkInterval = 25 * time.Millisecond
 		}
 	}
 	ticker := time.NewTicker(checkInterval)
@@ -2958,6 +3192,7 @@ func (s *sharedRuntimeSession) runCycle(reader io.ReadCloser) (error, bool) {
 			manualRecoveryCh = nil
 			s.setManualRecoveryPending(false)
 			s.setManualRecoveryInProgress(true)
+			s.escalateSoftGap(time.Now().UTC(), "ended", "manual_recovery")
 			s.incrementStallCount()
 			cancel()
 		}
@@ -2965,6 +3200,7 @@ func (s *sharedRuntimeSession) runCycle(reader io.ReadCloser) (error, bool) {
 		select {
 		case <-s.ctx.Done():
 			finalizeSourceReadPause(time.Now(), sourceReadPauseReasonContextCancel)
+			s.stopSoftGapWithoutRecovery("ended", "session_canceled")
 			cancel()
 			<-errCh
 			return nil, false
@@ -2983,21 +3219,34 @@ func (s *sharedRuntimeSession) runCycle(reader io.ReadCloser) (error, bool) {
 			manualRecoveryCh = nil
 			s.setManualRecoveryPending(false)
 			s.setManualRecoveryInProgress(true)
+			s.escalateSoftGap(time.Now().UTC(), "ended", "manual_recovery")
 			s.incrementStallCount()
 			cancel()
 		case err := <-errCh:
+			if errors.Is(err, errPumpStallDetected) && s.softGapEscalated() {
+				stallDetected = true
+			} else {
+				s.escalateSoftGap(time.Now().UTC(), "ended", softGapSourceEndReason(err))
+			}
 			finalizeSourceReadPause(time.Now(), sourceReadPauseReasonPumpExit)
 			return runCyclePumpResult(err, s.ctx.Err(), stallDetected, manualReason)
 		case <-ticker.C:
 			stats := s.pump.Stats()
 			now := time.Now()
+			s.maybeGraduateSourceHealth(now, stats)
 			lastByteReadAt := stats.LastByteReadAt
 			if !lastByteReadAt.IsZero() {
 				s.maybeLogFirstSourceBytes(lastByteReadAt)
 			}
 			if s.subscriberCount() == 0 {
 				clearSourceReadPauseWithoutTelemetry()
+				s.stopSoftGapWithoutRecovery("ended", "idle_no_subscribers")
 				continue
+			}
+			if !stallDetected && !s.currentSoftGapActive() {
+				if violation := evaluateQualityFloorBitrate(s.currentBitrateIfGraduated(now, stats.BytesPublished), s.resolveQualityFloor()); violation != nil {
+					s.triggerQualityFloorRecovery("live_bitrate", *violation)
+				}
 			}
 			if !lastByteReadAt.IsZero() {
 				readGap := now.Sub(lastByteReadAt)
@@ -3009,6 +3258,14 @@ func (s *sharedRuntimeSession) runCycle(reader io.ReadCloser) (error, bool) {
 				} else {
 					finalizeSourceReadPause(now, sourceReadPauseReasonRecovered)
 				}
+			}
+			if s.softGapGraceExpired(now) {
+				if s.escalateSoftGap(now, "escalated", "stall_failover_grace_expired") {
+					stallDetected = true
+					s.setManualRecoveryInProgress(true)
+					cancel()
+				}
+				continue
 			}
 			if s.manager.cfg.stallDetect <= 0 {
 				continue
@@ -3026,11 +3283,13 @@ func (s *sharedRuntimeSession) runCycle(reader io.ReadCloser) (error, bool) {
 			if stats.ChunksPublished <= cycleBaselineChunks {
 				stallBaseline = cycleStartTime
 			}
-			if time.Since(stallBaseline) >= s.manager.cfg.stallDetect && !stallDetected {
-				stallDetected = true
-				s.setManualRecoveryInProgress(true)
-				s.incrementStallCount()
-				cancel()
+			if now.Sub(stallBaseline) >= s.manager.cfg.stallDetect && !stallDetected {
+				_, escalated := s.beginSoftGap(stallBaseline, now, lastByteReadAt)
+				if escalated {
+					stallDetected = true
+					s.setManualRecoveryInProgress(true)
+					cancel()
+				}
 			}
 		}
 	}
@@ -3057,6 +3316,19 @@ func runCyclePumpResult(
 		}
 	}
 	return err, stallDetected
+}
+
+func softGapSourceEndReason(err error) string {
+	switch {
+	case err == nil, errors.Is(err, io.EOF):
+		return "source_eof"
+	case errors.Is(err, context.Canceled):
+		return "source_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "source_timeout"
+	default:
+		return "source_error"
+	}
 }
 
 func (s *sharedRuntimeSession) startInitialSource(ctx context.Context) (io.ReadCloser, channels.Source, error) {
@@ -3171,6 +3443,7 @@ func (s *sharedRuntimeSession) startRecoverySource(
 
 				s.manager.logger.Warn(
 					"shared session failover_source alternate retry window exhausted; falling back to full candidate pass",
+					"session_id", s.historySessionID,
 					"channel_id", s.channel.ChannelID,
 					"guide_number", s.channel.GuideNumber,
 					"source_id", alternate.SourceID,
@@ -3250,6 +3523,7 @@ func (s *sharedRuntimeSession) logFailoverRestartSameFallback(
 
 	s.manager.logger.Info(
 		"shared session failover_source recovery fallback to same-source retry",
+		"session_id", s.historySessionID,
 		"channel_id", s.channel.ChannelID,
 		"guide_number", s.channel.GuideNumber,
 		"source_id", currentSource.SourceID,
@@ -3408,6 +3682,7 @@ func (s *sharedRuntimeSession) startSourceWithCandidates(
 					return nil, channels.Source{}, guardErr
 				}
 				fields := []any{
+					"session_id", s.historySessionID,
 					"channel_id", s.channel.ChannelID,
 					"guide_number", s.channel.GuideNumber,
 					"source_id", source.SourceID,
@@ -3455,6 +3730,7 @@ func (s *sharedRuntimeSession) startSourceWithCandidates(
 			if recoveryCycle > 0 {
 				startupPTSOffset = s.currentRecoveryTimelinePTSOffset()
 			}
+			admissionStartedAt := time.Now().UTC()
 			reader, producer, startupProbe, startupRandomAccessReady, startupRandomAccessCodec, startupInventory, startupRetryRelaxedProbe, startupRetryReason, err := s.startSourceReader(
 				startupCtx,
 				source.SourceID,
@@ -3463,6 +3739,7 @@ func (s *sharedRuntimeSession) startSourceWithCandidates(
 				requireRandomAccess,
 				startupPTSOffset,
 			)
+			recordStartupAdmissionTelemetry(recoveryCycle, requireRandomAccess, admissionStartedAt, err)
 			stopStartupCtx()
 			if err != nil {
 				lastErr = err
@@ -3481,18 +3758,21 @@ func (s *sharedRuntimeSession) startSourceWithCandidates(
 				if !(startupCanceledByIdleGuard() && isRecoveryStartupLifecycleCancellation(err)) {
 					s.recordRecoveryAlternateStartupFailure(source.SourceID, err, recoveryCycle)
 				}
-				fields := []any{
-					"channel_id", s.channel.ChannelID,
-					"guide_number", s.channel.GuideNumber,
-					"source_id", source.SourceID,
-					"source_item_key", source.ItemKey,
-					"reason", startupFailureReason(err),
-					"idle_startup_canceled", startupCanceledByIdleGuard(),
-				}
-				if recoveryCycle > 0 {
-					fields = append(fields, "recovery_cycle", recoveryCycle, "recovery_reason", recoveryReason)
-				}
-				s.manager.logger.Warn("shared session source startup failed", fields...)
+				s.logSourceStartupFailure(
+					source,
+					err,
+					startupCanceledByIdleGuard(),
+					recoveryCycle,
+					recoveryReason,
+					i+1,
+					len(passCandidates),
+					startupProbe,
+					startupRandomAccessReady,
+					startupRandomAccessCodec,
+					startupInventory,
+					startupRetryRelaxedProbe,
+					startupRetryReason,
+				)
 				if i < len(passCandidates)-1 {
 					if settleErr := s.waitForFailoverRetrySettle(
 						ctx,
@@ -3523,7 +3803,6 @@ func (s *sharedRuntimeSession) startSourceWithCandidates(
 				startupRetryRelaxedProbe,
 				startupRetryReason,
 			)
-			s.recordSourceSuccess(ctx, source.SourceID)
 			s.manager.clearProviderOverlimitCooldownForSource(source.SourceID, source.StreamURL)
 			return reader, source, nil
 		}
@@ -3884,6 +4163,123 @@ func classifyRecoveryReason(err error, stallDetected bool) string {
 	return "source_error"
 }
 
+func startupAdmissionOutcome(err error) string {
+	if err == nil {
+		return "success"
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	}
+	reason := strings.ToLower(startupFailureReason(err))
+	switch {
+	case strings.Contains(reason, "timeout"):
+		return "timeout"
+	case strings.Contains(reason, "random access"),
+		strings.Contains(reason, "audio/video"),
+		strings.Contains(reason, "startup probe"),
+		strings.Contains(reason, "cutover"):
+		return "rejected"
+	case upstreamStatusCode(reason) > 0:
+		return "upstream"
+	default:
+		return "error"
+	}
+}
+
+func recordStartupAdmissionTelemetry(
+	recoveryCycle int64,
+	requireRandomAccess bool,
+	startedAt time.Time,
+	err error,
+) {
+	phase := "initial"
+	if recoveryCycle > 0 {
+		phase = "recovery"
+	}
+	randomAccess := "false"
+	if requireRandomAccess {
+		randomAccess = "true"
+	}
+	streamStartupAdmissionMetric.WithLabelValues(
+		phase,
+		randomAccess,
+		startupAdmissionOutcome(err),
+	).Inc()
+	if !startedAt.IsZero() {
+		duration := time.Since(startedAt)
+		if duration < 0 {
+			duration = 0
+		}
+		streamStartupAdmissionSecondsMetric.WithLabelValues(phase).Observe(duration.Seconds())
+	}
+}
+
+func boundedHardRecoveryReason(reason string) string {
+	reason = strings.ToLower(strings.TrimSpace(reason))
+	switch reason {
+	case "stall", "source_eof", "source_error", qualityFloorRecoveryReason:
+		return reason
+	}
+	if strings.HasPrefix(reason, "upstream_4") {
+		return "upstream_4xx"
+	}
+	if strings.HasPrefix(reason, "upstream_5") {
+		return "upstream_5xx"
+	}
+	if strings.Contains(reason, "timeout") {
+		return "timeout"
+	}
+	if reason != "" {
+		return "manual"
+	}
+	return "source_error"
+}
+
+func (s *sharedRuntimeSession) recordHardRecoveryMetric(observedAt time.Time, reason string) {
+	if s == nil {
+		return
+	}
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	}
+	s.mu.Lock()
+	recoveryCycle := s.recoveryCycle
+	selectedAt := s.lastSourceSelectedAt
+	sessionStartedAt := s.startedAt
+	s.mu.Unlock()
+	phase := hardRecoveryPhase(recoveryCycle, selectedAt, sessionStartedAt, observedAt)
+	streamHardRecoveriesMetric.WithLabelValues(phase, boundedHardRecoveryReason(reason)).Inc()
+}
+
+func hardRecoveryPhase(
+	recoveryCycle int64,
+	selectedAt time.Time,
+	sessionStartedAt time.Time,
+	observedAt time.Time,
+) string {
+	// The production baseline and canary gate define "early recovery" as the
+	// first hard recovery within 60 seconds of the initial source selection.
+	// Later recovery cycles must not multiply a tune-rate numerator.
+	if recoveryCycle != 0 {
+		return "steady"
+	}
+	baseline := selectedAt
+	if baseline.IsZero() {
+		baseline = sessionStartedAt
+	}
+	if baseline.IsZero() || observedAt.IsZero() {
+		return "steady"
+	}
+	elapsed := observedAt.Sub(baseline)
+	if elapsed >= 0 && elapsed < time.Minute {
+		return "early"
+	}
+	return "steady"
+}
+
 func (s *sharedRuntimeSession) beginRecoveryCycle(
 	recoveryReason string,
 ) (int64, time.Duration, int64, time.Time) {
@@ -4042,14 +4438,46 @@ func (s *sharedRuntimeSession) shouldEmitSlateAVCloseWarn(now time.Time) (bool, 
 	return true, suppressed
 }
 
-func shouldDowngradeSlateAVCloseErrorToDebug(err error, lifecycleCtx context.Context) bool {
+func slateAVCloseErrorType(err error, lifecycleCtx context.Context) string {
 	if err == nil || lifecycleCtx == nil {
-		return false
+		return "non_timeout"
 	}
 	if lifecycleErr := lifecycleCtx.Err(); lifecycleErr == nil {
+		return "non_timeout"
+	}
+	if isBenignSlateAVFontConfigCloseError(err) {
+		return "non_timeout_benign_fontconfig_canceled"
+	}
+	if isBenignSlateAVCanceledProcessExit(err) {
+		return "non_timeout_benign_canceled_exit"
+	}
+	return "non_timeout"
+}
+
+func normalizeSlateAVCloseErrorForLifecycle(err error, lifecycleCtx context.Context) error {
+	if err == nil || lifecycleCtx == nil {
+		return err
+	}
+	if lifecycleErr := lifecycleCtx.Err(); lifecycleErr == nil {
+		return err
+	}
+	if isBenignSlateAVFontConfigCloseError(err) || isBenignSlateAVCanceledProcessExit(err) {
+		return lifecycleCtx.Err()
+	}
+	return err
+}
+
+func isBenignSlateAVCanceledProcessExit(err error) bool {
+	if err == nil {
 		return false
 	}
-	return isBenignSlateAVFontConfigCloseError(err)
+	text := strings.ToLower(strings.TrimSpace(err.Error()))
+	if text == "" {
+		return false
+	}
+	return strings.Contains(text, "signal: killed") ||
+		strings.Contains(text, "signal: terminated") ||
+		strings.Contains(text, "signal: interrupt")
 }
 
 func isBenignSlateAVFontConfigCloseError(err error) bool {
@@ -4437,6 +4865,8 @@ func (s *sharedRuntimeSession) shouldTrackCycleFailure(now time.Time) (bool, tim
 	s.mu.Lock()
 	selectedAt := s.lastSourceSelectedAt
 	selectionReason := strings.TrimSpace(s.lastSourceSelectReason)
+	probationGeneration := s.sourceProbationGeneration
+	selectionGeneration := s.sourceSelectionGeneration
 	s.mu.Unlock()
 
 	if selectedAt.IsZero() {
@@ -4447,76 +4877,370 @@ func (s *sharedRuntimeSession) shouldTrackCycleFailure(now time.Time) (bool, tim
 		healthyFor = 0
 	}
 
-	// Only suppress cycle-close failure persistence for sources that were chosen
-	// during recovery and never stayed healthy long enough to be trusted.
+	// A selected source that has not graduated is intentionally persisted as a
+	// failure. This is the inverse of the legacy recovery-only suppression: an
+	// early failure is the evidence probation exists to retain.
+	if probationGeneration > 0 && probationGeneration == selectionGeneration {
+		return true, healthyFor, selectionReason
+	}
+
+	// Preserve legacy behavior for synthetic/unit sessions that predate a
+	// source-selection generation. Runtime selections always take the branch
+	// above.
 	if strings.HasPrefix(selectionReason, "recovery_cycle_") && healthyFor < minHealth {
 		return false, healthyFor, selectionReason
 	}
 	return true, healthyFor, selectionReason
 }
 
-func isRecoverySelectionReason(selectionReason string) bool {
-	return strings.HasPrefix(strings.TrimSpace(selectionReason), "recovery_cycle_")
+func (s *sharedRuntimeSession) pauseSourceProbationForSoftGap() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.sourceProbationCompleted &&
+		s.sourceProbationGeneration > 0 &&
+		s.sourceProbationGeneration == s.sourceSelectionGeneration {
+		s.sourceProbationHealthySince = time.Time{}
+	}
+	s.mu.Unlock()
 }
 
-func recoveryProfileProbeDelay(stallDetect, cycleFailureMinHealth time.Duration) time.Duration {
-	if cycleFailureMinHealth <= 0 {
-		return 0
+func (s *sharedRuntimeSession) restartSourceProbationAfterSoftGap(resumedAt time.Time) {
+	if s == nil {
+		return
 	}
-
-	delay := cycleFailureMinHealth
-	if stallDetect > 0 && stallDetect < delay {
-		delay = stallDetect
+	if resumedAt.IsZero() {
+		resumedAt = time.Now().UTC()
+	} else {
+		resumedAt = resumedAt.UTC()
 	}
-	if delay < profileProbeRecoveryDelayMin {
-		delay = profileProbeRecoveryDelayMin
+	s.mu.Lock()
+	if !s.sourceProbationCompleted &&
+		s.sourceProbationGeneration > 0 &&
+		s.sourceProbationGeneration == s.sourceSelectionGeneration {
+		s.sourceProbationHealthySince = resumedAt
 	}
-	if delay > profileProbeRecoveryDelayMax {
-		delay = profileProbeRecoveryDelayMax
-	}
-	return delay
+	s.mu.Unlock()
 }
 
-func profileProbeRestartCooldown(stallDetect time.Duration) time.Duration {
-	if stallDetect <= 0 {
-		return 0
-	}
-
-	cooldown := stallDetect / 2
-	if cooldown < profileProbeRestartCooldownMin {
-		cooldown = profileProbeRestartCooldownMin
-	}
-	if cooldown > profileProbeRestartCooldownMax {
-		cooldown = profileProbeRestartCooldownMax
-	}
-	return cooldown
+func (s *sharedRuntimeSession) maybeGraduateSourceHealth(now time.Time, pumpStats PumpStats) bool {
+	return s.graduateSourceHealth(now, pumpStats, false)
 }
 
-func (s *sharedRuntimeSession) profileProbeScheduleDelayLocked(selectionReason string, now time.Time) time.Duration {
+func (s *sharedRuntimeSession) graduateSourceHealth(now time.Time, pumpStats PumpStats, force bool) bool {
 	if s == nil || s.manager == nil {
-		return 0
+		return false
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	if !force {
+		softGapUnresolved := s.currentSoftGapStatus().State != softGapInactive
+		if softGapUnresolved {
+			return false
+		}
+		if !pumpStats.LastPublishAt.IsZero() && s.manager.cfg.stallDetect > 0 {
+			liveGap := now.Sub(pumpStats.LastPublishAt)
+			if liveGap >= s.manager.cfg.stallDetect {
+				return false
+			}
+		}
 	}
 
-	delay := time.Duration(0)
-	if isRecoverySelectionReason(selectionReason) {
-		delay = recoveryProfileProbeDelay(s.manager.cfg.stallDetect, s.manager.cfg.cycleFailureMinHealth)
+	s.mu.Lock()
+	if s.closed || s.ctx == nil || s.ctx.Err() != nil ||
+		s.sourceProbationCompleted ||
+		s.sourceProbationGeneration == 0 ||
+		s.sourceProbationGeneration != s.sourceSelectionGeneration {
+		s.mu.Unlock()
+		return false
+	}
+	minHealth := s.manager.cfg.cycleFailureMinHealth
+	healthySince := s.sourceProbationHealthySince
+	if healthySince.IsZero() {
+		s.mu.Unlock()
+		return false
+	}
+	bytesPublished := pumpStats.BytesPublished - s.sourceProbationBytesBase
+	chunksPublished := pumpStats.ChunksPublished - s.sourceProbationChunksBase
+	if bytesPublished < 0 {
+		bytesPublished = 0
+	}
+	if chunksPublished < 0 {
+		chunksPublished = 0
+	}
+	if !force {
+		if bytesPublished <= 0 || chunksPublished <= 0 || now.Sub(healthySince) < minHealth {
+			s.mu.Unlock()
+			return false
+		}
 	}
 
-	cooldown := profileProbeRestartCooldown(s.manager.cfg.stallDetect)
-	if cooldown <= 0 || s.profileProbeLastStartedAt.IsZero() {
-		return delay
+	generation := s.sourceSelectionGeneration
+	sourceID := s.sourceID
+	startedAt := s.sourceProbationStartedAt
+	selectionReason := s.lastSourceSelectReason
+	s.sourceProbationCompleted = true
+	s.sourceProbationOutcome = "graduated"
+	s.sourceProbationGraduatedAt = now
+	if s.historyCurrentSourceIdx >= 0 && s.historyCurrentSourceIdx < len(s.historySources) {
+		history := &s.historySources[s.historyCurrentSourceIdx]
+		if history.SelectionGeneration == generation {
+			history.ProbationGraduatedAt = now
+			history.ProbationOutcome = "graduated"
+		}
 	}
-	remaining := cooldown - now.Sub(s.profileProbeLastStartedAt)
-	if remaining <= 0 {
-		return delay
+	sessionID := s.historySessionID
+	s.mu.Unlock()
+
+	duration := now.Sub(startedAt)
+	if duration < 0 {
+		duration = 0
 	}
-	if remaining > delay {
-		return remaining
+	streamSourceProbationMetric.WithLabelValues("graduated").Inc()
+	streamSourceProbationSecondsMetric.Observe(duration.Seconds())
+	if s.manager.logger != nil {
+		s.manager.logger.Info(
+			"shared session source graduated healthy",
+			"session_id", sessionID,
+			"channel_id", s.channel.ChannelID,
+			"guide_number", s.channel.GuideNumber,
+			"source_id", sourceID,
+			"source_selection_generation", generation,
+			"selection_reason", strings.TrimSpace(selectionReason),
+			"probation_target", minHealth.String(),
+			"probation_duration", duration.String(),
+			"probation_bytes", bytesPublished,
+			"probation_chunks", chunksPublished,
+		)
 	}
-	return delay
+	s.recordSourceSuccess(s.ctx, sourceID)
+	s.startProfileProbeAfterGraduation(generation)
+	return true
+}
+
+func (s *sharedRuntimeSession) cleanIdleProbationMinHealth() time.Duration {
+	if s == nil || s.manager == nil {
+		return 0
+	}
+	minHealth := s.manager.cfg.cycleFailureMinHealth
+	idleWindow := s.manager.cfg.sessionIdleTimeout
+	if minHealth <= 0 {
+		return 0
+	}
+	threshold := idleWindow
+	if threshold <= 0 || threshold > minHealth {
+		threshold = minHealth
+	}
+	// A short idle timeout must not let surf-style sessions clear accumulated
+	// failure history after only a small fraction of the normal probation.
+	// Round the half-window up so even sub-microsecond test configurations keep
+	// a meaningful floor.
+	halfHealth := minHealth/2 + minHealth%2
+	if threshold < halfHealth {
+		return halfHealth
+	}
+	return threshold
+}
+
+// completeSourceProbationOnCleanIdle records a bounded alternate success for
+// shorter viewing sessions. The full live probation remains unchanged; this
+// path applies only after the last subscriber has remained absent for the
+// current idle token, at least half the normal health window has elapsed, and
+// the source is still publishing without a soft gap.
+func (s *sharedRuntimeSession) completeSourceProbationOnCleanIdle(token uint64, now time.Time) bool {
+	if s == nil || s.manager == nil {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	pumpStats := PumpStats{}
+	if s.pump != nil {
+		pumpStats = s.pump.Stats()
+	}
+
+	// Keep the established softGapMu -> s.mu order so a gap cannot start
+	// between the health check and completion decision.
+	s.softGapMu.Lock()
+	if s.softGap.State != softGapInactive {
+		s.softGapMu.Unlock()
+		return false
+	}
+	s.mu.Lock()
+	if s.closed || s.ctx == nil || s.ctx.Err() != nil ||
+		len(s.subscribers) != 0 || s.idleToken != token ||
+		s.sourceProbationCompleted ||
+		s.sourceProbationGeneration == 0 ||
+		s.sourceProbationGeneration != s.sourceSelectionGeneration {
+		s.mu.Unlock()
+		s.softGapMu.Unlock()
+		return false
+	}
+	minHealth := s.cleanIdleProbationMinHealth()
+	healthySince := s.sourceProbationHealthySince
+	if minHealth <= 0 || healthySince.IsZero() || now.Sub(healthySince) < minHealth {
+		s.mu.Unlock()
+		s.softGapMu.Unlock()
+		return false
+	}
+	bytesPublished := pumpStats.BytesPublished - s.sourceProbationBytesBase
+	chunksPublished := pumpStats.ChunksPublished - s.sourceProbationChunksBase
+	if bytesPublished <= 0 || chunksPublished <= 0 || pumpStats.LastPublishAt.IsZero() {
+		s.mu.Unlock()
+		s.softGapMu.Unlock()
+		return false
+	}
+	if s.manager.cfg.stallDetect > 0 {
+		liveGap := now.Sub(pumpStats.LastPublishAt)
+		if liveGap < 0 || liveGap >= s.manager.cfg.stallDetect {
+			s.mu.Unlock()
+			s.softGapMu.Unlock()
+			return false
+		}
+	}
+
+	generation := s.sourceSelectionGeneration
+	sourceID := s.sourceID
+	startedAt := s.sourceProbationStartedAt
+	selectionReason := s.lastSourceSelectReason
+	s.sourceProbationCompleted = true
+	s.sourceProbationOutcome = "clean_idle"
+	s.sourceProbationGraduatedAt = now
+	if s.historyCurrentSourceIdx >= 0 && s.historyCurrentSourceIdx < len(s.historySources) {
+		history := &s.historySources[s.historyCurrentSourceIdx]
+		if history.SelectionGeneration == generation {
+			history.ProbationGraduatedAt = now
+			history.ProbationOutcome = "clean_idle"
+		}
+	}
+	sessionID := s.historySessionID
+	s.mu.Unlock()
+	s.softGapMu.Unlock()
+
+	duration := now.Sub(startedAt)
+	if duration < 0 {
+		duration = 0
+	}
+	streamSourceProbationMetric.WithLabelValues("clean_idle").Inc()
+	streamSourceProbationSecondsMetric.Observe(duration.Seconds())
+	if s.manager.logger != nil {
+		s.manager.logger.Info(
+			"shared session source probation completed on clean idle",
+			"session_id", sessionID,
+			"channel_id", s.channel.ChannelID,
+			"guide_number", s.channel.GuideNumber,
+			"source_id", sourceID,
+			"source_selection_generation", generation,
+			"selection_reason", strings.TrimSpace(selectionReason),
+			"probation_target", s.manager.cfg.cycleFailureMinHealth.String(),
+			"clean_idle_min_health", minHealth.String(),
+			"probation_duration", duration.String(),
+			"probation_bytes", bytesPublished,
+			"probation_chunks", chunksPublished,
+		)
+	}
+	s.recordSourceSuccess(s.ctx, sourceID)
+	return true
+}
+
+func probationFailureOutcome(err error, stallDetected bool) string {
+	if _, manual := manualRecoveryReason(err); manual {
+		// Manual recovery is a synthetic reselection signal. It terminates the
+		// current generation without classifying the source as unstable.
+		return "canceled"
+	}
+	switch {
+	case stallDetected || errors.Is(err, errPumpStallDetected):
+		return "stall"
+	case errors.Is(err, io.EOF), errors.Is(err, errSourceEnded):
+		return "eof"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "canceled"
+	default:
+		return "error"
+	}
+}
+
+func (s *sharedRuntimeSession) failSourceProbation(
+	now time.Time,
+	err error,
+	stallDetected bool,
+) (error, bool) {
+	if s == nil || s.manager == nil {
+		return err, false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	outcome := probationFailureOutcome(err, stallDetected)
+
+	s.mu.Lock()
+	if s.sourceProbationCompleted ||
+		s.sourceProbationGeneration == 0 ||
+		s.sourceProbationGeneration != s.sourceSelectionGeneration {
+		s.mu.Unlock()
+		return err, false
+	}
+	generation := s.sourceSelectionGeneration
+	sourceID := s.sourceID
+	startedAt := s.sourceProbationStartedAt
+	selectionReason := s.lastSourceSelectReason
+	s.sourceProbationCompleted = true
+	s.sourceProbationOutcome = outcome
+	if s.historyCurrentSourceIdx >= 0 && s.historyCurrentSourceIdx < len(s.historySources) {
+		history := &s.historySources[s.historyCurrentSourceIdx]
+		if history.SelectionGeneration == generation {
+			history.ProbationOutcome = outcome
+		}
+	}
+	sessionID := s.historySessionID
+	s.mu.Unlock()
+
+	duration := now.Sub(startedAt)
+	if duration < 0 {
+		duration = 0
+	}
+	streamSourceProbationMetric.WithLabelValues(outcome).Inc()
+	streamSourceProbationSecondsMetric.Observe(duration.Seconds())
+	if s.manager.logger != nil {
+		logFn := s.manager.logger.Warn
+		if outcome == "canceled" {
+			logFn = s.manager.logger.Info
+		}
+		errorClass := boundedHardRecoveryReason(classifyRecoveryReason(err, stallDetected))
+		if outcome == "canceled" {
+			errorClass = "canceled"
+		}
+		logFn(
+			"shared session source probation failed",
+			"session_id", sessionID,
+			"channel_id", s.channel.ChannelID,
+			"guide_number", s.channel.GuideNumber,
+			"source_id", sourceID,
+			"source_selection_generation", generation,
+			"selection_reason", strings.TrimSpace(selectionReason),
+			"probation_target", s.manager.cfg.cycleFailureMinHealth.String(),
+			"probation_duration", duration.String(),
+			"probation_outcome", outcome,
+			"error_class", errorClass,
+		)
+	}
+	return errors.New("startup_passed_unstable_" + outcome), true
+}
+
+func (s *sharedRuntimeSession) cancelSourceProbation() {
+	if s == nil {
+		return
+	}
+	_, _ = s.failSourceProbation(time.Now().UTC(), context.Canceled, false)
 }
 
 func (s *sharedRuntimeSession) tunerID() int {
@@ -4579,6 +5303,7 @@ func (s *sharedRuntimeSession) abortRecoveryIfIdle(recoveryCycle int64, recovery
 	if s.manager != nil && s.manager.logger != nil {
 		s.manager.logger.Info(
 			"shared session aborted recovery while idle without subscribers",
+			"session_id", s.historySessionID,
 			"channel_id", s.channel.ChannelID,
 			"guide_number", s.channel.GuideNumber,
 			"source_id", s.currentSourceID(),
@@ -4671,6 +5396,7 @@ func (s *sharedRuntimeSession) startupAttemptContext(
 				if s.manager != nil && s.manager.logger != nil {
 					s.manager.logger.Info(
 						"shared session canceled startup attempt while idle without subscribers",
+						"session_id", s.historySessionID,
 						"channel_id", s.channel.ChannelID,
 						"guide_number", s.channel.GuideNumber,
 						"source_id", s.currentSourceID(),
@@ -4843,6 +5569,7 @@ func (s *sharedRuntimeSession) startCurrentSourceWithBackoff(
 			}
 			s.manager.logger.Warn(
 				"shared session source lease acquire failed",
+				"session_id", s.historySessionID,
 				"channel_id", s.channel.ChannelID,
 				"guide_number", s.channel.GuideNumber,
 				"source_id", source.SourceID,
@@ -4876,6 +5603,7 @@ func (s *sharedRuntimeSession) startCurrentSourceWithBackoff(
 			"restart_same_startup_attempt",
 		)
 		startupPTSOffset := s.currentRecoveryTimelinePTSOffset()
+		admissionStartedAt := time.Now().UTC()
 		reader, producer, startupProbe, startupRandomAccessReady, startupRandomAccessCodec, startupInventory, startupRetryRelaxedProbe, startupRetryReason, err := s.startSourceReader(
 			startupCtx,
 			source.SourceID,
@@ -4884,6 +5612,7 @@ func (s *sharedRuntimeSession) startCurrentSourceWithBackoff(
 			true,
 			startupPTSOffset,
 		)
+		recordStartupAdmissionTelemetry(recoveryCycle, true, admissionStartedAt, err)
 		stopStartupCtx()
 		if err != nil {
 			lastErr = err
@@ -4898,18 +5627,20 @@ func (s *sharedRuntimeSession) startCurrentSourceWithBackoff(
 			if !(startupCanceledByIdleGuard() && isRecoveryStartupLifecycleCancellation(err)) {
 				s.recordRecoveryAlternateStartupFailure(source.SourceID, err, recoveryCycle)
 			}
-			s.manager.logger.Warn(
-				"shared session source startup failed",
-				"channel_id", s.channel.ChannelID,
-				"guide_number", s.channel.GuideNumber,
-				"source_id", source.SourceID,
-				"source_item_key", source.ItemKey,
-				"reason", startupFailureReason(err),
-				"idle_startup_canceled", startupCanceledByIdleGuard(),
-				"recovery_cycle", recoveryCycle,
-				"recovery_reason", recoveryReason,
-				"recovery_attempt", attempt,
-				"recovery_max_attempts", maxAttempts,
+			s.logSourceStartupFailure(
+				source,
+				err,
+				startupCanceledByIdleGuard(),
+				recoveryCycle,
+				recoveryReason,
+				attempt,
+				maxAttempts,
+				startupProbe,
+				startupRandomAccessReady,
+				startupRandomAccessCodec,
+				startupInventory,
+				startupRetryRelaxedProbe,
+				startupRetryReason,
 			)
 			continue
 		}
@@ -4930,7 +5661,6 @@ func (s *sharedRuntimeSession) startCurrentSourceWithBackoff(
 			startupRetryRelaxedProbe,
 			startupRetryReason,
 		)
-		s.recordSourceSuccess(ctx, source.SourceID)
 		s.manager.clearProviderOverlimitCooldownForSource(source.SourceID, source.StreamURL)
 		return reader, source, nil
 	}
@@ -5055,6 +5785,7 @@ func (s *sharedRuntimeSession) ensureLeaseForSource(ctx context.Context, source 
 
 	if s.manager != nil && s.manager.logger != nil {
 		fields := []any{
+			"session_id", s.historySessionID,
 			"channel_id", s.channel.ChannelID,
 			"guide_number", s.channel.GuideNumber,
 			"source_id", source.SourceID,
@@ -5486,11 +6217,13 @@ func (s *sharedRuntimeSession) startSourceReader(
 			logLevel:     s.manager.cfg.ffmpegSourceStderrLogLevel,
 			maxLineBytes: s.manager.cfg.ffmpegSourceStderrMaxLineBytes,
 			context: ffmpegSourceStderrLogContext{
-				channelID:   s.channel.ChannelID,
-				guideNumber: s.channel.GuideNumber,
-				sourceID:    sourceID,
-				sourceURL:   streamURL,
-				tunerID:     s.tunerID(),
+				sessionID:        s.historySessionID,
+				channelID:        s.channel.ChannelID,
+				guideNumber:      s.channel.GuideNumber,
+				sourceID:         sourceID,
+				sourceURL:        streamURL,
+				tunerID:          s.tunerID(),
+				startupAttemptID: s.nextSourceStartupAttemptID(),
 			},
 		},
 		requireRandomAccess,
@@ -5601,6 +6334,7 @@ func (s *sharedRuntimeSession) addSubscriber(clientAddr string) (uint64, uint64,
 		s.historyPeakSubscribers = current
 	}
 	sourceID := s.sourceID
+	sourceSelectionGeneration := s.sourceSelectionGeneration
 	sourceItemKey := s.sourceItemKey
 	producer := s.producer
 	sessionStartedAt := s.startedAt
@@ -5623,11 +6357,13 @@ func (s *sharedRuntimeSession) addSubscriber(clientAddr string) (uint64, uint64,
 		}
 		s.manager.logger.Info(
 			"shared session subscriber connected",
+			"session_id", s.historySessionID,
 			"channel_id", s.channel.ChannelID,
 			"guide_number", s.channel.GuideNumber,
 			"guide_name", s.channel.GuideName,
 			"tuner_id", tunerID,
 			"source_id", sourceID,
+			"source_selection_generation", sourceSelectionGeneration,
 			"source_item_key", sourceItemKey,
 			"producer", producer,
 			"subscriber_id", subscriberID,
@@ -5642,6 +6378,7 @@ func (s *sharedRuntimeSession) addSubscriber(clientAddr string) (uint64, uint64,
 	if previousSubscribers == 0 && s.manager != nil && s.manager.logger != nil {
 		s.manager.logger.Info(
 			"shared session entered active_subscribers",
+			"session_id", s.historySessionID,
 			"channel_id", s.channel.ChannelID,
 			"guide_number", s.channel.GuideNumber,
 			"guide_name", s.channel.GuideName,
@@ -5651,6 +6388,7 @@ func (s *sharedRuntimeSession) addSubscriber(clientAddr string) (uint64, uint64,
 			"subscribers", currentSubscribers,
 			"session_started_at", sessionStartedAt,
 			"source_id", sourceID,
+			"source_selection_generation", sourceSelectionGeneration,
 			"source_item_key", sourceItemKey,
 			"producer", producer,
 		)
@@ -5675,6 +6413,7 @@ func (s *sharedRuntimeSession) removeSubscriber(subscriberID uint64, reason stri
 		tunerID             = -1
 		tunerLeaseToken     uint64
 		sourceID            int64
+		selectionGeneration uint64
 		sessionStartedAt    time.Time
 		token               uint64
 		shouldMarkPreempt   bool
@@ -5705,6 +6444,7 @@ func (s *sharedRuntimeSession) removeSubscriber(subscriberID uint64, reason stri
 		tunerLeaseToken = s.lease.token
 	}
 	sourceID = s.sourceID
+	selectionGeneration = s.sourceSelectionGeneration
 	sessionStartedAt = s.startedAt
 	closed = s.closed
 	if currentSubscribers == 0 && !closed {
@@ -5749,6 +6489,7 @@ func (s *sharedRuntimeSession) removeSubscriber(subscriberID uint64, reason stri
 		removedAt,
 		tunerID,
 		sourceID,
+		selectionGeneration,
 		sessionStartedAt,
 		previousSubscribers,
 		currentSubscribers,
@@ -5993,11 +6734,20 @@ func (s *sharedRuntimeSession) logSubscriberDisconnected(
 	removedAt time.Time,
 	tunerID int,
 	sourceID int64,
+	selectionGeneration uint64,
 	sessionStartedAt time.Time,
 	subscribersBefore int,
 	subscribersAfter int,
 ) {
-	if !found || s == nil || s.manager == nil || s.manager.logger == nil {
+	if !found || s == nil {
+		return
+	}
+	phase := s.subscriberDisconnectPhase()
+	streamSubscriberDisconnectMetric.WithLabelValues(
+		phase,
+		normalizeSubscriberRemovalReason(reason),
+	).Inc()
+	if s.manager == nil || s.manager.logger == nil {
 		return
 	}
 	duration := removedAt.Sub(subscriber.StartedAt)
@@ -6006,11 +6756,13 @@ func (s *sharedRuntimeSession) logSubscriberDisconnected(
 	}
 	s.manager.logger.Info(
 		"shared session subscriber disconnected",
+		"session_id", s.historySessionID,
 		"channel_id", s.channel.ChannelID,
 		"guide_number", s.channel.GuideNumber,
 		"guide_name", s.channel.GuideName,
 		"tuner_id", tunerID,
 		"source_id", sourceID,
+		"source_selection_generation", selectionGeneration,
 		"subscriber_id", subscriber.SubscriberID,
 		"client_addr", subscriber.ClientAddr,
 		"reason", normalizeSubscriberRemovalReason(reason),
@@ -6023,12 +6775,33 @@ func (s *sharedRuntimeSession) logSubscriberDisconnected(
 	)
 }
 
+func (s *sharedRuntimeSession) subscriberDisconnectPhase() string {
+	if s == nil {
+		return "live"
+	}
+	softGapState := s.currentSoftGapStatus().State
+	if softGapState == softGapActive || softGapState == softGapResuming {
+		return "soft_gap"
+	}
+	if softGapState == softGapEscalated || softGapState == softGapHardRecovery {
+		return "hard_recovery"
+	}
+	s.mu.Lock()
+	hardRecovery := s.manualRecoveryInProgress
+	s.mu.Unlock()
+	if hardRecovery {
+		return "hard_recovery"
+	}
+	return "live"
+}
+
 func (s *sharedRuntimeSession) logIdleCancellation(reason string, tunerID int, token uint64) {
 	if s == nil || s.manager == nil || s.manager.logger == nil {
 		return
 	}
 	s.manager.logger.Info(
 		"shared session canceled while idle",
+		"session_id", s.historySessionID,
 		"channel_id", s.channel.ChannelID,
 		"guide_number", s.channel.GuideNumber,
 		"guide_name", s.channel.GuideName,
@@ -6062,6 +6835,8 @@ func (s *sharedRuntimeSession) cancelIdleIfCurrent(token uint64, reason string, 
 	if hook != nil {
 		hook()
 	}
+
+	s.completeSourceProbationOnCleanIdle(token, time.Now().UTC())
 
 	tunerID := -1
 	tunerLeaseToken := uint64(0)
@@ -6148,8 +6923,103 @@ func enhanceInventoryWithPersistedProfile(inventory startupStreamInventory, sour
 	return inventory
 }
 
+func persistedStreamProfile(source channels.Source) (streamProfile, time.Time) {
+	profile := streamProfile{
+		Width:      source.ProfileWidth,
+		Height:     source.ProfileHeight,
+		FrameRate:  source.ProfileFPS,
+		VideoCodec: strings.TrimSpace(strings.ToLower(source.ProfileVideoCodec)),
+		AudioCodec: strings.TrimSpace(strings.ToLower(source.ProfileAudioCodec)),
+		BitrateBPS: source.ProfileBitrateBPS,
+	}
+	lastProbeAt := time.Time{}
+	if source.LastProbeAt > 0 {
+		lastProbeAt = time.Unix(source.LastProbeAt, 0).UTC()
+	}
+	return profile, lastProbeAt
+}
+
 func (s *sharedRuntimeSession) setSourceState(source channels.Source, producer, selectionReason string) {
 	s.setSourceStateWithStartupProbe(source, producer, selectionReason, startupProbeTelemetry{}, false, "", startupStreamInventory{}, false, "")
+}
+
+func appendStartupTelemetryLogFields(
+	fields []any,
+	startupProbe startupProbeTelemetry,
+	startupRandomAccessReady bool,
+	startupRandomAccessCodec string,
+	startupInventory startupStreamInventory,
+	startupRetryRelaxedProbe bool,
+	startupRetryReason string,
+) []any {
+	startupProbe = startupProbe.normalized()
+	startupInventory = startupInventory.normalized()
+	startupRetryReason = strings.TrimSpace(startupRetryReason)
+	startupVideoCodecs := strings.Join(startupInventory.videoCodecs, ",")
+	startupAudioCodecs := strings.Join(startupInventory.audioCodecs, ",")
+
+	return append(
+		fields,
+		"source_startup_probe_raw_bytes", startupProbe.rawBytes,
+		"source_startup_probe_trimmed_bytes", startupProbe.trimmedBytes,
+		"source_startup_probe_cutover_offset", startupProbe.cutoverOffset,
+		"source_startup_probe_dropped_bytes", startupProbe.droppedBytes,
+		"source_startup_probe_bytes", startupProbe.trimmedBytes,
+		"source_startup_random_access_ready", startupRandomAccessReady,
+		"source_startup_random_access_codec", strings.TrimSpace(startupRandomAccessCodec),
+		"source_startup_inventory_method", startupInventory.detectionMethod,
+		"source_startup_video_streams", startupInventory.videoStreamCount,
+		"source_startup_audio_streams", startupInventory.audioStreamCount,
+		"source_startup_video_codecs", startupVideoCodecs,
+		"source_startup_audio_codecs", startupAudioCodecs,
+		"source_startup_component_state", startupInventory.componentState(),
+		"source_startup_retry_relaxed_probe", startupRetryRelaxedProbe,
+		"source_startup_retry_reason", startupRetryReason,
+	)
+}
+
+func (s *sharedRuntimeSession) logSourceStartupFailure(
+	source channels.Source,
+	err error,
+	idleStartupCanceled bool,
+	recoveryCycle int64,
+	recoveryReason string,
+	recoveryAttempt int,
+	recoveryMaxAttempts int,
+	startupProbe startupProbeTelemetry,
+	startupRandomAccessReady bool,
+	startupRandomAccessCodec string,
+	startupInventory startupStreamInventory,
+	startupRetryRelaxedProbe bool,
+	startupRetryReason string,
+) {
+	if s == nil || s.manager == nil || s.manager.logger == nil {
+		return
+	}
+
+	fields := []any{
+		"session_id", s.historySessionID,
+		"channel_id", s.channel.ChannelID,
+		"guide_number", s.channel.GuideNumber,
+		"source_id", source.SourceID,
+		"source_item_key", strings.TrimSpace(source.ItemKey),
+		"reason", startupFailureReason(err),
+		"idle_startup_canceled", idleStartupCanceled,
+		"recovery_cycle", recoveryCycle,
+		"recovery_reason", strings.TrimSpace(recoveryReason),
+		"recovery_attempt", recoveryAttempt,
+		"recovery_max_attempts", recoveryMaxAttempts,
+	}
+	fields = appendStartupTelemetryLogFields(
+		fields,
+		startupProbe,
+		startupRandomAccessReady,
+		startupRandomAccessCodec,
+		startupInventory,
+		startupRetryRelaxedProbe,
+		startupRetryReason,
+	)
+	s.manager.logger.Warn("shared session source startup failed", fields...)
 }
 
 func (s *sharedRuntimeSession) setSourceStateWithStartupProbe(
@@ -6178,13 +7048,8 @@ func (s *sharedRuntimeSession) setSourceStateWithStartupProbe(
 	startupProbeCutoverPercent := startupProbe.cutoverPercent()
 
 	var (
-		profileProbeCtx        context.Context
-		profileProbeCancel     context.CancelFunc
-		profileProbeGeneration uint64
-		profileProbeDelay      time.Duration
-		warnHighCutover        bool
-		highCutoverCoalesced   int64
-		runProfileProbe        bool
+		warnHighCutover      bool
+		highCutoverCoalesced int64
 	)
 
 	s.mu.Lock()
@@ -6219,12 +7084,25 @@ func (s *sharedRuntimeSession) setSourceStateWithStartupProbe(
 	s.sourceStartupRetryRelaxedProbe = startupRetryRelaxedProbe
 	s.sourceStartupRetryReason = startupRetryReason
 	s.sourceSelectBytesBase = pumpStats.BytesPublished
+	s.sourceSelectionGeneration++
+	selectionGeneration := s.sourceSelectionGeneration
+	s.sourceProbationGeneration = selectionGeneration
+	s.sourceProbationStartedAt = selectedAt
+	s.sourceProbationHealthySince = selectedAt
+	s.sourceProbationBytesBase = pumpStats.BytesPublished
+	s.sourceProbationChunksBase = pumpStats.ChunksPublished
+	s.sourceProbationGraduatedAt = time.Time{}
+	s.sourceProbationOutcome = "probationary"
+	s.sourceProbationCompleted = false
 	if s.historyCurrentSourceIdx >= 0 && s.historyCurrentSourceIdx < len(s.historySources) {
 		if s.historySources[s.historyCurrentSourceIdx].DeselectedAt.IsZero() {
 			s.historySources[s.historyCurrentSourceIdx].DeselectedAt = selectedAt
 		}
 	}
 	s.historySources = append(s.historySources, SharedSessionSourceHistory{
+		SelectionGeneration:            selectionGeneration,
+		ProbationStartedAt:             selectedAt,
+		ProbationOutcome:               "probationary",
 		SourceID:                       source.SourceID,
 		ItemKey:                        strings.TrimSpace(source.ItemKey),
 		StreamURL:                      sourceStreamURL,
@@ -6251,7 +7129,7 @@ func (s *sharedRuntimeSession) setSourceStateWithStartupProbe(
 	sourceChanged := previousSourceID == 0 || previousSourceID != source.SourceID
 	sourceURLChanged := previousSourceURL != sourceStreamURL
 	if sourceChanged || sourceURLChanged {
-		s.sourceProfile = streamProfile{}
+		s.sourceProfile, s.sourceProfileLastProbeAt = persistedStreamProfile(source)
 	}
 	s.producer = producer
 	s.sourceSelects++
@@ -6276,21 +7154,7 @@ func (s *sharedRuntimeSession) setSourceStateWithStartupProbe(
 		}
 	}
 	s.profileProbeGeneration++
-	profileProbeGeneration = s.profileProbeGeneration
 	s.updateCurrentHistorySourceProfileLocked()
-	profileMissing := sourceProfileIsEmpty(s.sourceProfile)
-	shouldProbeProfile := sourceStreamURL != "" &&
-		s.ctx != nil &&
-		s.manager != nil &&
-		s.manager.cfg.mode != "direct" &&
-		(sourceChanged || sourceURLChanged || profileMissing)
-	if shouldProbeProfile {
-		profileProbeDelay = s.profileProbeScheduleDelayLocked(strings.TrimSpace(selectionReason), selectedAt)
-		profileProbeCtx, profileProbeCancel = context.WithCancel(s.ctx)
-		s.profileProbeCancel = profileProbeCancel
-		s.profileProbePersistWg.Add(1)
-		runProfileProbe = true
-	}
 	sourceSelects := s.sourceSelects
 	sameSourceReselectCount := s.sameSourceReselectCount
 	alertCrossed := sameSourceReselectAlertThreshold > 0 &&
@@ -6303,20 +7167,6 @@ func (s *sharedRuntimeSession) setSourceStateWithStartupProbe(
 		tunerID = s.lease.ID
 	}
 	s.mu.Unlock()
-
-	if runProfileProbe && profileProbeCtx != nil {
-		go func() {
-			defer s.profileProbePersistWg.Done()
-			s.runStreamProfileProbe(
-				profileProbeCtx,
-				profileProbeCancel,
-				profileProbeGeneration,
-				source.SourceID,
-				sourceStreamURL,
-				profileProbeDelay,
-			)
-		}()
-	}
 
 	if s.manager != nil && s.manager.logger != nil {
 		since := time.Since(sessionStartedAt)
@@ -6337,6 +7187,8 @@ func (s *sharedRuntimeSession) setSourceStateWithStartupProbe(
 			"guide_name", s.channel.GuideName,
 			"tuner_id", tunerID,
 			"source_id", source.SourceID,
+			"session_id", s.historySessionID,
+			"source_selection_generation", selectionGeneration,
 			"source_item_key", strings.TrimSpace(source.ItemKey),
 			"source_url", sanitizeStreamURLForLog(sourceStreamURL),
 			"source_startup_probe_raw_bytes", startupProbe.rawBytes,
@@ -6373,6 +7225,8 @@ func (s *sharedRuntimeSession) setSourceStateWithStartupProbe(
 				"guide_name", s.channel.GuideName,
 				"tuner_id", tunerID,
 				"source_id", source.SourceID,
+				"session_id", s.historySessionID,
+				"source_selection_generation", selectionGeneration,
 				"source_item_key", strings.TrimSpace(source.ItemKey),
 				"threshold", sameSourceReselectAlertThreshold,
 				"same_source_reselect_count", sameSourceReselectCount,
@@ -6385,11 +7239,14 @@ func (s *sharedRuntimeSession) setSourceStateWithStartupProbe(
 		}
 		if warnHighCutover {
 			warnFields := []any{
+				"session_id", s.historySessionID,
 				"channel_id", s.channel.ChannelID,
 				"guide_number", s.channel.GuideNumber,
 				"guide_name", s.channel.GuideName,
 				"tuner_id", tunerID,
 				"source_id", source.SourceID,
+				"source_selection_generation", selectionGeneration,
+				"selection_reason", strings.TrimSpace(selectionReason),
 				"source_item_key", strings.TrimSpace(source.ItemKey),
 				"source_startup_probe_raw_bytes", startupProbe.rawBytes,
 				"source_startup_probe_trimmed_bytes", startupProbe.trimmedBytes,
@@ -6403,6 +7260,245 @@ func (s *sharedRuntimeSession) setSourceStateWithStartupProbe(
 			}
 			s.manager.logger.Warn("shared session startup probe cutover warning", warnFields...)
 		}
+		s.manager.logger.Info(
+			"shared session source probation started",
+			"session_id", s.historySessionID,
+			"channel_id", s.channel.ChannelID,
+			"guide_number", s.channel.GuideNumber,
+			"source_id", source.SourceID,
+			"source_selection_generation", selectionGeneration,
+			"selection_reason", strings.TrimSpace(selectionReason),
+			"probation_started_at", selectedAt,
+			"probation_target", s.manager.cfg.cycleFailureMinHealth.String(),
+			"probation_bytes_base", pumpStats.BytesPublished,
+			"probation_chunks_base", pumpStats.ChunksPublished,
+		)
+	}
+	if s.manager != nil && s.manager.cfg.cycleFailureMinHealth <= 0 {
+		s.graduateSourceHealth(selectedAt, pumpStats, true)
+	}
+}
+
+func (s *sharedRuntimeSession) startProfileProbeAfterGraduation(selectionGeneration uint64) bool {
+	if s == nil || s.manager == nil || s.manager.cfg.mode == "direct" {
+		return false
+	}
+	now := time.Now().UTC()
+	s.mu.Lock()
+	if s.closed || s.ctx == nil || s.ctx.Err() != nil ||
+		s.sourceSelectionGeneration != selectionGeneration ||
+		s.sourceProbationOutcome != "graduated" ||
+		s.sourceStreamURL == "" {
+		s.mu.Unlock()
+		return false
+	}
+	profileFreshness := s.manager.cfg.sourceProfileFreshness
+	if profileFreshness <= 0 {
+		profileFreshness = defaultSharedSourceProfileFreshness
+	}
+	if !sourceProfileIsEmpty(s.sourceProfile) &&
+		!s.sourceProfileLastProbeAt.IsZero() &&
+		now.Sub(s.sourceProfileLastProbeAt) >= 0 &&
+		now.Sub(s.sourceProfileLastProbeAt) < profileFreshness {
+		s.mu.Unlock()
+		return false
+	}
+	if s.profileProbeCancel != nil {
+		s.profileProbeCancel()
+	}
+	probeCtx, probeCancel := context.WithCancel(s.ctx)
+	s.profileProbeCancel = probeCancel
+	probeGeneration := s.profileProbeGeneration
+	sourceID := s.sourceID
+	streamURL := s.sourceStreamURL
+	s.profileProbePersistWg.Add(1)
+	s.mu.Unlock()
+
+	go func() {
+		defer s.profileProbePersistWg.Done()
+		s.runStreamProfileProbe(
+			probeCtx,
+			probeCancel,
+			probeGeneration,
+			sourceID,
+			streamURL,
+			0,
+		)
+	}()
+	return true
+}
+
+func (m *SessionManager) runStreamProfileProbeSingleflight(
+	ctx context.Context,
+	ffprobePath string,
+	streamURL string,
+	sourceID int64,
+) (streamProfile, error) {
+	if m == nil {
+		return streamProfile{}, errors.New("stream profile probe manager is not configured")
+	}
+	callKey := strings.TrimSpace(streamURL)
+	if callKey == "" {
+		return streamProfile{}, errors.New("stream profile probe URL is empty")
+	}
+	scope := providerOverlimitScopeKey(sourceID, streamURL)
+
+	m.profileProbeMu.Lock()
+	if m.profileProbeCalls == nil {
+		m.profileProbeCalls = make(map[string]*streamProfileProbeCall)
+	}
+	if m.profileProbeScopeSem == nil {
+		m.profileProbeScopeSem = make(map[string]*streamProfileProbeScopeState)
+	}
+	if existing := m.profileProbeCalls[callKey]; existing != nil {
+		m.profileProbeMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return streamProfile{}, ctx.Err()
+		case <-existing.done:
+			return existing.profile, existing.err
+		}
+	}
+	call := &streamProfileProbeCall{done: make(chan struct{})}
+	m.profileProbeCalls[callKey] = call
+	scopeState := m.profileProbeScopeStateLocked(scope, time.Now().UTC())
+	m.profileProbeMu.Unlock()
+
+	select {
+	case scopeState.sem <- struct{}{}:
+		call.profile, call.err = streamProfileProbeRunner(ctx, ffprobePath, streamURL, 0)
+		<-scopeState.sem
+	case <-ctx.Done():
+		call.err = ctx.Err()
+	}
+
+	m.profileProbeMu.Lock()
+	m.releaseProfileProbeScopeStateLocked(scopeState, time.Now().UTC())
+	delete(m.profileProbeCalls, callKey)
+	close(call.done)
+	m.profileProbeMu.Unlock()
+	return call.profile, call.err
+}
+
+func (m *SessionManager) profileProbeScopeStateLocked(scope string, now time.Time) *streamProfileProbeScopeState {
+	if m.profileProbeScopeSem == nil {
+		m.profileProbeScopeSem = make(map[string]*streamProfileProbeScopeState)
+	}
+	if m.profileProbeIdleScopes == nil {
+		m.profileProbeIdleScopes = list.New()
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	scope = normalizeProviderOverlimitScope(scope)
+	if state := m.profileProbeScopeSem[scope]; state != nil {
+		if state.idleElement != nil {
+			m.profileProbeIdleScopes.Remove(state.idleElement)
+			state.idleElement = nil
+		}
+		state.refs++
+		state.lastTouched = now
+		return state
+	}
+
+	// Idle states enter this queue exactly when their refcount reaches zero,
+	// so eviction is O(1) instead of scanning every cached scope on a miss.
+	for len(m.profileProbeScopeSem) >= profileProbeScopeStateLimit && m.profileProbeIdleScopes.Len() > 0 {
+		oldest := m.profileProbeIdleScopes.Front()
+		m.profileProbeIdleScopes.Remove(oldest)
+		state, _ := oldest.Value.(*streamProfileProbeScopeState)
+		if state == nil {
+			continue
+		}
+		state.idleElement = nil
+		if state.refs == 0 && m.profileProbeScopeSem[state.scope] == state {
+			delete(m.profileProbeScopeSem, state.scope)
+		}
+	}
+
+	if len(m.profileProbeScopeSem) < profileProbeScopeStateLimit {
+		state := &streamProfileProbeScopeState{
+			sem:         make(chan struct{}, 1),
+			refs:        1,
+			lastTouched: now,
+			scope:       scope,
+		}
+		m.profileProbeScopeSem[scope] = state
+		return state
+	}
+
+	if len(m.profileProbeOverflowShards) != profileProbeOverflowShardCount {
+		m.profileProbeOverflowShards = newProfileProbeOverflowShards()
+	}
+	state := m.profileProbeOverflowShards[profileProbeOverflowShardIndex(scope)]
+	state.refs++
+	state.lastTouched = now
+	streamProfileProbeScopeOverflowMetric.Inc()
+	return state
+}
+
+func (m *SessionManager) releaseProfileProbeScopeStateLocked(state *streamProfileProbeScopeState, now time.Time) {
+	if m == nil || state == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if state.refs > 0 {
+		state.refs--
+	}
+	state.lastTouched = now
+	if state.refs != 0 || state.overflow || state.scope == "" ||
+		m.profileProbeScopeSem[state.scope] != state {
+		return
+	}
+	if m.profileProbeIdleScopes == nil {
+		m.profileProbeIdleScopes = list.New()
+	}
+	if state.idleElement == nil {
+		state.idleElement = m.profileProbeIdleScopes.PushBack(state)
+		return
+	}
+	m.profileProbeIdleScopes.MoveToBack(state.idleElement)
+}
+
+func profileProbeOverflowShardIndex(scope string) int {
+	// FNV-1a keeps provider scopes stable across the fixed shard set without
+	// adding high-cardinality state or labels.
+	var hash uint32 = 2166136261
+	for i := 0; i < len(scope); i++ {
+		hash ^= uint32(scope[i])
+		hash *= 16777619
+	}
+	return int(hash % profileProbeOverflowShardCount)
+}
+
+func profileProbeResultClass(err error) string {
+	if err == nil {
+		return "success"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	message := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(message, "timed out"), strings.Contains(message, "timeout"):
+		return "timeout"
+	case strings.Contains(message, "http error"),
+		strings.Contains(message, "status 4"),
+		strings.Contains(message, "status 5"),
+		strings.Contains(message, "server returned"):
+		return "upstream"
+	case strings.Contains(message, "invalid data"),
+		strings.Contains(message, "decode"),
+		strings.Contains(message, "no video or audio"),
+		strings.Contains(message, "ffprobe output"):
+		return "decode"
+	default:
+		return "error"
 	}
 }
 
@@ -6449,21 +7545,55 @@ func (s *sharedRuntimeSession) runStreamProfileProbe(
 		s.mu.Unlock()
 		return
 	}
+	selectionGeneration := s.sourceSelectionGeneration
+	if s.sourceProbationOutcome != "graduated" {
+		s.mu.Unlock()
+		return
+	}
+	sessionID := s.historySessionID
 	s.profileProbeLastStartedAt = startedAt
 	s.mu.Unlock()
 
-	profile, err := streamProfileProbeRunner(probeCtx, s.manager.cfg.ffprobePath, streamURL, 0)
+	if s.manager != nil && s.manager.logger != nil {
+		s.manager.logger.Info(
+			"shared session profile probe started",
+			"session_id", sessionID,
+			"channel_id", s.channel.ChannelID,
+			"guide_number", s.channel.GuideNumber,
+			"source_id", sourceID,
+			"source_selection_generation", selectionGeneration,
+			"source_url", sanitizeStreamURLForLog(streamURL),
+		)
+	}
+
+	profile, err := s.manager.runStreamProfileProbeSingleflight(
+		probeCtx,
+		s.manager.cfg.ffprobePath,
+		streamURL,
+		sourceID,
+	)
+	finishedAt := time.Now().UTC()
+	duration := finishedAt.Sub(startedAt)
+	if duration < 0 {
+		duration = 0
+	}
+	resultClass := profileProbeResultClass(err)
+	streamProfileProbeMetric.WithLabelValues(resultClass).Inc()
+	streamProfileProbeSecondsMetric.Observe(duration.Seconds())
+	if s.manager != nil && s.manager.logger != nil {
+		s.manager.logger.Info(
+			"shared session profile probe finished",
+			"session_id", sessionID,
+			"channel_id", s.channel.ChannelID,
+			"guide_number", s.channel.GuideNumber,
+			"source_id", sourceID,
+			"source_selection_generation", selectionGeneration,
+			"source_url", sanitizeStreamURLForLog(streamURL),
+			"profile_probe_duration", duration.String(),
+			"result_class", resultClass,
+		)
+	}
 	if err != nil {
-		if probeCtx.Err() == nil && s.manager != nil && s.manager.logger != nil {
-			s.manager.logger.Debug(
-				"shared session stream profile probe failed",
-				"channel_id", s.channel.ChannelID,
-				"guide_number", s.channel.GuideNumber,
-				"source_id", sourceID,
-				"source_url", sanitizeStreamURLForLog(streamURL),
-				"error", err,
-			)
-		}
 		return
 	}
 
@@ -6480,7 +7610,12 @@ func (s *sharedRuntimeSession) runStreamProfileProbe(
 		s.mu.Unlock()
 		return
 	}
+	if s.sourceSelectionGeneration != selectionGeneration || s.sourceProbationOutcome != "graduated" {
+		s.mu.Unlock()
+		return
+	}
 	s.sourceProfile = profile
+	s.sourceProfileLastProbeAt = finishedAt
 	s.updateCurrentHistorySourceProfileLocked()
 	s.mu.Unlock()
 
@@ -6489,7 +7624,7 @@ func (s *sharedRuntimeSession) runStreamProfileProbe(
 	}
 
 	profileUpdate := channels.SourceProfileUpdate{
-		LastProbeAt: time.Now().UTC(),
+		LastProbeAt: finishedAt,
 		Width:       profile.Width,
 		Height:      profile.Height,
 		FPS:         profile.FrameRate,
@@ -6498,6 +7633,10 @@ func (s *sharedRuntimeSession) runStreamProfileProbe(
 		BitrateBPS:  profile.BitrateBPS,
 	}
 	s.persistSourceProfileWithRetry(probeCtx, sourceID, streamURL, profileUpdate)
+
+	if violation := evaluateQualityFloorProfile(profile, s.resolveQualityFloor()); violation != nil {
+		s.triggerQualityFloorRecovery("profile_probe", *violation)
+	}
 }
 
 // persistSourceProfileWithRetry attempts to persist a source profile update
@@ -6527,9 +7666,11 @@ func (s *sharedRuntimeSession) persistSourceProfileWithRetry(
 		if s.manager.logger != nil {
 			s.manager.logger.Debug(
 				"shared session failed to persist stream profile",
+				"session_id", s.historySessionID,
 				"channel_id", s.channel.ChannelID,
 				"guide_number", s.channel.GuideNumber,
 				"source_id", sourceID,
+				"source_selection_generation", s.currentSourceSelectionGeneration(),
 				"source_url", sanitizeStreamURLForLog(streamURL),
 				"attempt", attempt,
 				"max_attempts", maxAttempts,
@@ -6582,11 +7723,13 @@ func (s *sharedRuntimeSession) maybeLogFirstSourceBytes(observedAt time.Time) {
 	}
 	s.manager.logger.Info(
 		"shared session observed first source bytes",
+		"session_id", s.historySessionID,
 		"channel_id", s.channel.ChannelID,
 		"guide_number", s.channel.GuideNumber,
 		"guide_name", s.channel.GuideName,
 		"tuner_id", tunerID,
 		"source_id", sourceID,
+		"source_selection_generation", s.currentSourceSelectionGeneration(),
 		"source_item_key", sourceItemKey,
 		"producer", producer,
 		"session_started_at", sessionStartedAt,
@@ -6612,6 +7755,619 @@ func (s *sharedRuntimeSession) subscriberCount() int {
 	return len(s.subscribers)
 }
 
+func (s *sharedRuntimeSession) currentSourceSelectionGeneration() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sourceSelectionGeneration
+}
+
+func (s *sharedRuntimeSession) nextSourceStartupAttemptID() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sourceStartupAttemptID++
+	return s.sourceStartupAttemptID
+}
+
+func softGapStatusFromSnapshot(snapshot softGapSnapshot) softGapStatusSnapshot {
+	return softGapStatusSnapshot{
+		Generation:         snapshot.Generation,
+		StartedAt:          snapshot.StartedAt,
+		State:              snapshot.State,
+		SelfRecoveredCount: snapshot.SelfRecoveredCount,
+		EscalatedCount:     snapshot.EscalatedCount,
+		EndedCount:         snapshot.EndedCount,
+	}
+}
+
+// publishSoftGapStatusLocked publishes an immutable, read-optimized view.
+// Callers must hold softGapMu. Slow filler shutdown remains coordinated by
+// softGapMu state, while status and disconnect paths avoid contending with it.
+func (s *sharedRuntimeSession) publishSoftGapStatusLocked() {
+	if s == nil {
+		return
+	}
+	status := softGapStatusFromSnapshot(s.softGap)
+	s.softGapView.Store(&status)
+}
+
+func (s *sharedRuntimeSession) currentSoftGapStatus() softGapStatusSnapshot {
+	if s == nil {
+		return softGapStatusSnapshot{}
+	}
+	if status := s.softGapView.Load(); status != nil {
+		return *status
+	}
+	// Synthetic tests and embedders may initialize softGap directly. Preserve
+	// that behavior without publishing a potentially stale view.
+	s.softGapMu.Lock()
+	status := softGapStatusFromSnapshot(s.softGap)
+	s.softGapMu.Unlock()
+	return status
+}
+
+func (s *sharedRuntimeSession) waitForSoftGapResume(resume *softGapResumeSignal) error {
+	if resume == nil {
+		return nil
+	}
+	if s == nil || s.ctx == nil {
+		<-resume.done
+		return nil
+	}
+	select {
+	case <-resume.done:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+}
+
+func (s *sharedRuntimeSession) beginSoftGap(
+	stallBaseline time.Time,
+	now time.Time,
+	lastByteReadAt time.Time,
+) (started bool, escalated bool) {
+	if s == nil || s.manager == nil || s.ctx == nil || s.ctx.Err() != nil {
+		return false, false
+	}
+	if s.subscriberCount() == 0 {
+		return false, false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	if stallBaseline.IsZero() {
+		return false, false
+	}
+	stallBaseline = stallBaseline.UTC()
+
+	s.softGapMu.Lock()
+	if s.softGap.State != softGapInactive {
+		escalated = s.softGap.State == softGapEscalated || s.softGap.State == softGapHardRecovery
+		s.softGapMu.Unlock()
+		return false, escalated
+	}
+	// sessionChunkPublisher records live publication before releasing this
+	// mutex. Recheck that timestamp so a ticker sample taken just before a live
+	// publish cannot start filler after the stream already resumed.
+	if s.softGap.LastLivePublishedAt.After(stallBaseline) {
+		stallBaseline = s.softGap.LastLivePublishedAt
+	}
+	if gap := now.Sub(stallBaseline); gap < s.manager.cfg.stallDetect {
+		s.softGapMu.Unlock()
+		return false, false
+	}
+
+	startedAt := stallBaseline.Add(s.manager.cfg.stallDetect)
+	if startedAt.After(now) {
+		startedAt = now
+	}
+	readGap := time.Duration(0)
+	if !lastByteReadAt.IsZero() {
+		readGap = now.Sub(lastByteReadAt)
+		if readGap < 0 {
+			readGap = 0
+		}
+	}
+	s.softGap.Generation++
+	s.softGap.SelectionGeneration = s.currentSourceSelectionGeneration()
+	s.softGap.StartedAt = startedAt
+	s.softGap.LivePublishGap = now.Sub(stallBaseline)
+	s.softGap.SourceReadGap = readGap
+	s.softGap.State = softGapActive
+	s.softGap.EscalationOutcome = ""
+	s.softGap.EscalationReason = ""
+	s.softGap.EscalatedAt = time.Time{}
+	s.pauseSourceProbationForSoftGap()
+	// startRecoveryHeartbeat publishes the live-to-keepalive boundary before
+	// launching filler. Recovery publications bypass the live coordinator, so
+	// holding softGapMu here serializes the entire cutover with resumed live
+	// packets. When a grace filler mode is configured, the grace tier starts
+	// instead: decoder-neutral packets with no boundary, promoted to the full
+	// filler only if the gap escalates.
+	graceMode := s.manager.cfg.recoveryFillerGraceMode
+	if graceMode == recoveryFillerModeNull || graceMode == recoveryFillerModePSI {
+		s.softGap.HeartbeatGraceMode = true
+		s.softGap.StopHeartbeat = s.startGraceRecoveryHeartbeat(s.ctx)
+	} else {
+		s.softGap.HeartbeatGraceMode = false
+		s.softGap.StopHeartbeat = s.startRecoveryHeartbeat(s.ctx)
+	}
+	snapshot := s.softGap
+	s.publishSoftGapStatusLocked()
+	s.softGapMu.Unlock()
+
+	s.logSoftGapStarted(snapshot, now)
+	if s.manager.cfg.stallFailoverGrace <= 0 {
+		escalated = s.escalateSoftGap(now, "escalated", "stall_grace_disabled")
+	}
+	return true, escalated
+}
+
+func (s *sharedRuntimeSession) softGapGraceExpired(now time.Time) bool {
+	if s == nil || s.manager == nil {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	s.softGapMu.Lock()
+	defer s.softGapMu.Unlock()
+	if s.softGap.State != softGapActive || s.softGap.StartedAt.IsZero() {
+		return false
+	}
+	return s.manager.cfg.stallFailoverGrace <= 0 ||
+		now.Sub(s.softGap.StartedAt) >= s.manager.cfg.stallFailoverGrace
+}
+
+func (s *sharedRuntimeSession) escalateSoftGap(now time.Time, outcome, reason string) bool {
+	if s == nil {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	outcome = strings.TrimSpace(outcome)
+	if outcome == "" {
+		outcome = "escalated"
+	}
+	reason = strings.TrimSpace(reason)
+
+	s.softGapMu.Lock()
+	if s.softGap.State != softGapActive {
+		s.softGapMu.Unlock()
+		return false
+	}
+	s.softGap.State = softGapEscalated
+	s.softGap.EscalationOutcome = outcome
+	s.softGap.EscalationReason = reason
+	s.softGap.EscalatedAt = now
+	switch outcome {
+	case "escalated":
+		s.softGap.EscalatedCount++
+	case "ended":
+		s.softGap.EndedCount++
+	}
+	snapshot := s.softGap
+	s.publishSoftGapStatusLocked()
+	s.softGapMu.Unlock()
+
+	s.recordSoftGapOutcome(snapshot, outcome, now)
+	if outcome == "escalated" {
+		s.incrementStallCount()
+		s.promoteGraceHeartbeat(snapshot.Generation)
+	}
+	return true
+}
+
+// promoteGraceHeartbeat swaps a grace-tier keepalive for the full recovery
+// filler once a soft gap has escalated. The grace stop func never publishes a
+// keepalive_to_live boundary, and the full heartbeat publishes the standard
+// live_to_keepalive boundary on start, so the subscriber-visible cutover
+// happens exactly here. Generation and state are re-verified after the grace
+// stop because the gap may have been torn down concurrently.
+func (s *sharedRuntimeSession) promoteGraceHeartbeat(generation uint64) {
+	if s == nil {
+		return
+	}
+	s.softGapMu.Lock()
+	if s.softGap.Generation != generation ||
+		s.softGap.State != softGapEscalated ||
+		!s.softGap.HeartbeatGraceMode {
+		s.softGapMu.Unlock()
+		return
+	}
+	stopGrace := s.softGap.StopHeartbeat
+	s.softGapMu.Unlock()
+
+	if stopGrace != nil {
+		stopGrace(false)
+	}
+
+	s.softGapMu.Lock()
+	if s.softGap.Generation != generation ||
+		s.softGap.State != softGapEscalated ||
+		!s.softGap.HeartbeatGraceMode {
+		s.softGapMu.Unlock()
+		return
+	}
+	s.softGap.HeartbeatGraceMode = false
+	s.softGap.StopHeartbeat = s.startRecoveryHeartbeat(s.ctx)
+	s.publishSoftGapStatusLocked()
+	s.softGapMu.Unlock()
+}
+
+func (s *sharedRuntimeSession) stopSoftGapWithoutRecovery(outcome, reason string) bool {
+	if s == nil {
+		return false
+	}
+	now := time.Now().UTC()
+	outcome = strings.TrimSpace(outcome)
+	if outcome == "" {
+		outcome = "ended"
+	}
+
+	for {
+		s.softGapMu.Lock()
+		switch s.softGap.State {
+		case softGapResuming:
+			resume := s.softGap.Resume
+			s.softGapMu.Unlock()
+			if resume == nil {
+				return false
+			}
+			<-resume.done
+			continue
+		case softGapActive:
+			generation := s.softGap.Generation
+			resume := newSoftGapResumeSignal()
+			s.softGap.State = softGapResuming
+			s.softGap.Resume = resume
+			stopHeartbeat := s.softGap.StopHeartbeat
+			s.publishSoftGapStatusLocked()
+			s.softGapMu.Unlock()
+			// Once this branch publishes resume ownership, every exit must wake
+			// waiters even if a future state-machine change violates the guarded
+			// generation/state invariant below.
+			defer resume.complete()
+
+			if stopHeartbeat != nil {
+				stopHeartbeat(false)
+			}
+
+			s.softGapMu.Lock()
+			if s.softGap.Generation != generation ||
+				s.softGap.State != softGapResuming ||
+				s.softGap.Resume != resume {
+				s.softGapMu.Unlock()
+				s.logSoftGapResumeOwnershipLost(generation, "stop_without_recovery")
+				return false
+			}
+			s.softGap.EscalationOutcome = outcome
+			s.softGap.EscalationReason = strings.TrimSpace(reason)
+			s.softGap.EscalatedAt = now
+			s.softGap.EndedCount++
+			snapshot := s.softGap
+			s.softGap.State = softGapInactive
+			s.softGap.StopHeartbeat = nil
+			s.softGap.Resume = nil
+			s.publishSoftGapStatusLocked()
+			s.softGapMu.Unlock()
+			resume.complete()
+
+			s.recordSoftGapOutcome(snapshot, outcome, now)
+			return true
+		default:
+			s.softGapMu.Unlock()
+			return false
+		}
+	}
+}
+
+func (s *sharedRuntimeSession) softGapEscalated() bool {
+	if s == nil {
+		return false
+	}
+	state := s.currentSoftGapStatus().State
+	return state == softGapEscalated || state == softGapHardRecovery
+}
+
+func (s *sharedRuntimeSession) logSoftGapResumeOwnershipLost(expectedGeneration uint64, owner string) {
+	if s == nil || s.manager == nil || s.manager.logger == nil {
+		return
+	}
+	status := s.currentSoftGapStatus()
+	s.manager.logger.Error(
+		"shared session soft gap resume ownership invariant violated",
+		"session_id", s.historySessionID,
+		"channel_id", s.channel.ChannelID,
+		"guide_number", s.channel.GuideNumber,
+		"owner", strings.TrimSpace(owner),
+		"expected_soft_gap_generation", expectedGeneration,
+		"observed_soft_gap_generation", status.Generation,
+		"observed_soft_gap_state", status.State,
+		"source_selection_generation", s.currentSourceSelectionGeneration(),
+	)
+}
+
+func (s *sharedRuntimeSession) publishLiveChunk(data []byte, publishedAt time.Time) error {
+	if s == nil || len(data) == 0 {
+		return nil
+	}
+	if s.ring == nil {
+		return ErrRingClosed
+	}
+	if publishedAt.IsZero() {
+		publishedAt = time.Now().UTC()
+	} else {
+		publishedAt = publishedAt.UTC()
+	}
+	for {
+		now := time.Now().UTC()
+		s.softGapMu.Lock()
+		if s.softGap.State == softGapActive && s.manager != nil &&
+			(s.manager.cfg.stallFailoverGrace <= 0 ||
+				now.Sub(s.softGap.StartedAt) >= s.manager.cfg.stallFailoverGrace) {
+			s.softGapMu.Unlock()
+			s.escalateSoftGap(now, "escalated", "stall_failover_grace_expired")
+			return errPumpStallDetected
+		}
+
+		switch s.softGap.State {
+		case softGapEscalated, softGapHardRecovery:
+			s.softGapMu.Unlock()
+			return errPumpStallDetected
+		case softGapResuming:
+			resume := s.softGap.Resume
+			s.softGapMu.Unlock()
+			if resume == nil {
+				return errPumpStallDetected
+			}
+			if err := s.waitForSoftGapResume(resume); err != nil {
+				return err
+			}
+			continue
+		case softGapActive:
+			generation := s.softGap.Generation
+			resume := newSoftGapResumeSignal()
+			stopHeartbeat := s.softGap.StopHeartbeat
+			s.softGap.State = softGapResuming
+			s.softGap.Resume = resume
+			s.publishSoftGapStatusLocked()
+			s.softGapMu.Unlock()
+			// The owner is solely responsible for completion. Keep this defer in
+			// addition to the normal-path completion so invariant failures cannot
+			// strand teardown or live-publisher waiters.
+			defer resume.complete()
+
+			// Drain filler and publish its keepalive-to-live boundary without
+			// holding softGapMu. Other live publishers wait on resumeDone, while
+			// watchdog/status readers can continue observing the resuming state.
+			if stopHeartbeat != nil {
+				stopHeartbeat(true)
+			}
+			s.observePublishedChunk(data, publishedAt)
+			publishErr := s.ring.PublishChunk(data, publishedAt)
+			recoveredAt := time.Now().UTC()
+
+			var recoveredSnapshot softGapSnapshot
+			recovered := false
+			s.softGapMu.Lock()
+			if s.softGap.Generation == generation &&
+				s.softGap.State == softGapResuming &&
+				s.softGap.Resume == resume {
+				s.softGap.LastLivePublishedAt = publishedAt
+				s.softGap.State = softGapInactive
+				s.softGap.StopHeartbeat = nil
+				s.softGap.Resume = nil
+				s.softGap.SelfRecoveredCount++
+				recoveredSnapshot = s.softGap
+				recovered = true
+				s.publishSoftGapStatusLocked()
+			}
+			s.softGapMu.Unlock()
+			resume.complete()
+
+			if recovered {
+				s.recordSoftGapOutcome(recoveredSnapshot, "self_recovered", recoveredAt)
+				s.restartSourceProbationAfterSoftGap(recoveredAt)
+			} else {
+				s.logSoftGapResumeOwnershipLost(generation, "publish_live")
+			}
+			return publishErr
+		default:
+			s.observePublishedChunk(data, publishedAt)
+			publishErr := s.ring.PublishChunk(data, publishedAt)
+			s.softGap.LastLivePublishedAt = publishedAt
+			s.softGapMu.Unlock()
+			return publishErr
+		}
+	}
+}
+
+func (s *sharedRuntimeSession) startOrReuseRecoveryHeartbeat(ctx context.Context) func(...bool) {
+	if s == nil {
+		return func(...bool) {}
+	}
+	var (
+		generation    uint64
+		stopHeartbeat func(...bool)
+	)
+	for {
+		s.softGapMu.Lock()
+		if s.softGap.State == softGapResuming {
+			resume := s.softGap.Resume
+			s.softGapMu.Unlock()
+			if resume == nil || s.waitForSoftGapResume(resume) != nil {
+				return func(...bool) {}
+			}
+			continue
+		}
+		if s.softGap.State != softGapEscalated || s.softGap.StopHeartbeat == nil {
+			s.softGapMu.Unlock()
+			return s.startRecoveryHeartbeat(ctx)
+		}
+		if s.softGap.HeartbeatGraceMode {
+			// Hard recovery must run the full configured filler, not the
+			// decoder-neutral grace tier. Promote first, then re-enter the
+			// loop to adopt the promoted heartbeat.
+			graceGeneration := s.softGap.Generation
+			s.softGapMu.Unlock()
+			s.promoteGraceHeartbeat(graceGeneration)
+			continue
+		}
+		generation = s.softGap.Generation
+		s.softGap.State = softGapHardRecovery
+		stopHeartbeat = s.softGap.StopHeartbeat
+		s.publishSoftGapStatusLocked()
+		s.softGapMu.Unlock()
+		break
+	}
+
+	var stopOnce sync.Once
+	return func(emitLiveTransition ...bool) {
+		stopOnce.Do(func() {
+			stopHeartbeat(emitLiveTransition...)
+			s.softGapMu.Lock()
+			if s.softGap.Generation == generation && s.softGap.State == softGapHardRecovery {
+				s.softGap.State = softGapInactive
+				s.softGap.StopHeartbeat = nil
+				s.publishSoftGapStatusLocked()
+			}
+			s.softGapMu.Unlock()
+		})
+	}
+}
+
+func (s *sharedRuntimeSession) stopSoftGapForSessionEnd() {
+	if s == nil {
+		return
+	}
+	if s.stopSoftGapWithoutRecovery("ended", "session_ended") {
+		return
+	}
+	for {
+		s.softGapMu.Lock()
+		state := s.softGap.State
+		if state == softGapInactive {
+			s.softGapMu.Unlock()
+			return
+		}
+		if state == softGapResuming {
+			resume := s.softGap.Resume
+			s.softGapMu.Unlock()
+			if resume == nil {
+				return
+			}
+			<-resume.done
+			continue
+		}
+		generation := s.softGap.Generation
+		stopHeartbeat := s.softGap.StopHeartbeat
+		s.softGapMu.Unlock()
+		if stopHeartbeat != nil {
+			stopHeartbeat(false)
+		}
+		s.softGapMu.Lock()
+		if s.softGap.Generation == generation {
+			s.softGap.State = softGapInactive
+			s.softGap.StopHeartbeat = nil
+			s.publishSoftGapStatusLocked()
+		}
+		s.softGapMu.Unlock()
+		return
+	}
+}
+
+func (s *sharedRuntimeSession) logSoftGapStarted(snapshot softGapSnapshot, observedAt time.Time) {
+	if s == nil || s.manager == nil || s.manager.logger == nil {
+		return
+	}
+	fields := s.softGapLogFields(snapshot, observedAt)
+	s.manager.logger.Warn("shared session soft gap started", fields...)
+}
+
+func (s *sharedRuntimeSession) recordSoftGapOutcome(
+	snapshot softGapSnapshot,
+	outcome string,
+	observedAt time.Time,
+) {
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	}
+	duration := observedAt.Sub(snapshot.StartedAt)
+	if duration < 0 {
+		duration = 0
+	}
+	streamSoftGapsMetric.WithLabelValues(outcome).Inc()
+	streamSoftGapSecondsMetric.Observe(duration.Seconds())
+	if s == nil || s.manager == nil || s.manager.logger == nil {
+		return
+	}
+	fields := s.softGapLogFields(snapshot, observedAt)
+	fields = append(fields,
+		"soft_gap_duration", duration.String(),
+		"soft_gap_outcome", outcome,
+		"soft_gap_reason", snapshot.EscalationReason,
+	)
+	message := "shared session soft gap recovered"
+	switch outcome {
+	case "ended":
+		message = "shared session soft gap ended"
+	case "self_recovered":
+	default:
+		message = "shared session soft gap escalated"
+	}
+	s.manager.logger.Warn(message, fields...)
+}
+
+func (s *sharedRuntimeSession) softGapLogFields(snapshot softGapSnapshot, observedAt time.Time) []any {
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	}
+	s.mu.Lock()
+	sourceID := s.sourceID
+	selectionReason := s.lastSourceSelectReason
+	selectedAt := s.lastSourceSelectedAt
+	sessionID := s.historySessionID
+	startedAt := s.startedAt
+	s.mu.Unlock()
+	sinceSessionStart := observedAt.Sub(startedAt)
+	if sinceSessionStart < 0 {
+		sinceSessionStart = 0
+	}
+	sinceSourceSelect := observedAt.Sub(selectedAt)
+	if selectedAt.IsZero() || sinceSourceSelect < 0 {
+		sinceSourceSelect = 0
+	}
+	return []any{
+		"session_id", sessionID,
+		"channel_id", s.channel.ChannelID,
+		"guide_number", s.channel.GuideNumber,
+		"source_id", sourceID,
+		"source_selection_generation", snapshot.SelectionGeneration,
+		"selection_reason", strings.TrimSpace(selectionReason),
+		"since_session_start", sinceSessionStart.String(),
+		"since_source_select", sinceSourceSelect.String(),
+		"live_publish_gap", snapshot.LivePublishGap.String(),
+		"source_read_gap", snapshot.SourceReadGap.String(),
+		"ffmpeg_rw_timeout", s.manager.cfg.ffmpegRWTimeout.String(),
+		"stall_detect", s.manager.cfg.stallDetect.String(),
+		"stall_failover_grace", s.manager.cfg.stallFailoverGrace.String(),
+		"soft_gap_generation", snapshot.Generation,
+		"soft_gap_started_at", snapshot.StartedAt,
+	}
+}
+
 func (p *sessionChunkPublisher) PublishChunk(data []byte, publishedAt time.Time) error {
 	if p == nil || p.session == nil || p.session.ring == nil {
 		return ErrRingClosed
@@ -6619,8 +8375,7 @@ func (p *sessionChunkPublisher) PublishChunk(data []byte, publishedAt time.Time)
 	if len(data) == 0 {
 		return nil
 	}
-	p.session.observePublishedChunk(data, publishedAt)
-	return p.session.ring.PublishChunk(data, publishedAt)
+	return p.session.publishLiveChunk(data, publishedAt)
 }
 
 func (p *sessionChunkPublisher) CopiesPublishedChunkData() bool {
@@ -6648,25 +8403,29 @@ func (s *sharedRuntimeSession) chunkPublisher() ChunkPublisher {
 	return s.ring
 }
 
-func (s *sharedRuntimeSession) publishChunk(data []byte, publishedAt time.Time) error {
-	if s == nil || len(data) == 0 {
-		return nil
-	}
-	publisher := s.chunkPublisher()
-	if publisher == nil {
-		return nil
-	}
-	return publisher.PublishChunk(data, publishedAt)
-}
-
 func (s *sharedRuntimeSession) publishRecoveryKeepaliveChunk(data []byte, publishedAt time.Time) error {
 	if s == nil || len(data) == 0 {
 		return nil
 	}
-	if err := s.publishChunk(data, publishedAt); err != nil {
+	if err := s.publishRecoveryChunk(data, publishedAt); err != nil {
 		return err
 	}
 	return s.observeRecoveryKeepaliveChunk(len(data), publishedAt)
+}
+
+// publishRecoveryChunk bypasses the live publisher coordinator. Recovery
+// filler and transition packets are emitted only while the coordinator owns
+// the live/filler boundary, so routing them back through sessionChunkPublisher
+// would recurse into the soft-gap resume path.
+func (s *sharedRuntimeSession) publishRecoveryChunk(data []byte, publishedAt time.Time) error {
+	if s == nil || len(data) == 0 {
+		return nil
+	}
+	if s.ring == nil {
+		return ErrRingClosed
+	}
+	s.observePublishedChunk(data, publishedAt)
+	return s.ring.PublishChunk(data, publishedAt)
 }
 
 func (s *sharedRuntimeSession) beginRecoveryKeepalive(startedAt time.Time) (float64, float64) {
@@ -6802,9 +8561,11 @@ func (s *sharedRuntimeSession) observeRecoveryKeepaliveChunk(chunkBytes int, pub
 	if s.manager != nil && s.manager.logger != nil {
 		s.manager.logger.Warn(
 			"shared session recovery keepalive overproduction guardrail triggered",
+			"session_id", s.historySessionID,
 			"channel_id", channelID,
 			"guide_number", guideNumber,
 			"source_id", sourceID,
+			"source_selection_generation", s.currentSourceSelectionGeneration(),
 			"mode", strings.TrimSpace(mode),
 			"guardrail_count", guardrailCount,
 			"reason", guardrailReason,
@@ -6908,6 +8669,19 @@ func (s *sharedRuntimeSession) observePublishedChunk(data []byte, publishedAt ti
 }
 
 func (s *sharedRuntimeSession) startRecoveryHeartbeat(ctx context.Context) func(...bool) {
+	return s.startTieredRecoveryHeartbeat(ctx, false)
+}
+
+// startGraceRecoveryHeartbeat starts the decoder-neutral grace-tier keepalive
+// used between stall detection and soft-gap escalation. It publishes only
+// NULL/PSI packets — no transition boundaries — so a gap that self-heals
+// within the failover grace resumes live output without any visible slate
+// cutover.
+func (s *sharedRuntimeSession) startGraceRecoveryHeartbeat(ctx context.Context) func(...bool) {
+	return s.startTieredRecoveryHeartbeat(ctx, true)
+}
+
+func (s *sharedRuntimeSession) startTieredRecoveryHeartbeat(ctx context.Context, graceTier bool) func(...bool) {
 	if s == nil || s.manager == nil || s.ring == nil {
 		return func(...bool) {}
 	}
@@ -6924,10 +8698,17 @@ func (s *sharedRuntimeSession) startRecoveryHeartbeat(ctx context.Context) func(
 	}
 
 	keepaliveMode := strings.ToLower(strings.TrimSpace(s.manager.cfg.recoveryFillerMode))
+	if graceTier {
+		keepaliveMode = strings.ToLower(strings.TrimSpace(s.manager.cfg.recoveryFillerGraceMode))
+	}
 	switch keepaliveMode {
 	case "", recoveryFillerModeNull:
 		keepaliveMode = recoveryFillerModeNull
-	case recoveryFillerModePSI, recoveryFillerModeSlateAV:
+	case recoveryFillerModePSI:
+	case recoveryFillerModeSlateAV:
+		if graceTier {
+			keepaliveMode = recoveryFillerModeNull
+		}
 	default:
 		keepaliveMode = recoveryFillerModeNull
 	}
@@ -6935,24 +8716,31 @@ func (s *sharedRuntimeSession) startRecoveryHeartbeat(ctx context.Context) func(
 
 	keepaliveCtx, cancelKeepalive := context.WithCancel(ctx)
 	doneCh := make(chan struct{})
-	s.setRecoveryTransitionState(
-		transitionStrategy,
-		transitionStrategy,
-		false,
-	)
+	if !graceTier {
+		s.setRecoveryTransitionState(
+			transitionStrategy,
+			transitionStrategy,
+			false,
+		)
+	}
 	s.setRecoveryKeepaliveMode(keepaliveMode)
 	startedAt := time.Now().UTC()
 	expectedRate, profileRate := s.beginRecoveryKeepalive(startedAt)
-	_ = s.publishRecoveryTransitionBoundary("live_to_keepalive")
+	if !graceTier {
+		_ = s.publishRecoveryTransitionBoundary("live_to_keepalive")
+	}
 
 	if s.manager != nil && s.manager.logger != nil {
 		profile := s.currentRecoveryFillerProfile()
 		s.manager.logger.Info(
 			"shared session recovery keepalive started",
+			"session_id", s.historySessionID,
 			"channel_id", s.channel.ChannelID,
 			"guide_number", s.channel.GuideNumber,
 			"source_id", s.currentSourceID(),
+			"source_selection_generation", s.currentSourceSelectionGeneration(),
 			"mode", keepaliveMode,
+			"keepalive_tier", keepaliveTierLabel(graceTier),
 			"recovery_transition_strategy", transitionStrategy,
 			"profile_resolution", formatResolution(profile.Width, profile.Height),
 			"profile_fps", profile.FrameRate,
@@ -6996,38 +8784,200 @@ func (s *sharedRuntimeSession) startRecoveryHeartbeat(ctx context.Context) func(
 		}
 	}()
 
+	var stopOnce sync.Once
 	return func(emitLiveTransition ...bool) {
-		publishLiveTransition := true
-		if len(emitLiveTransition) > 0 {
-			publishLiveTransition = emitLiveTransition[0]
-		}
-		cancelKeepalive()
-		<-doneCh
-		snapshot := s.completeRecoveryKeepalive(time.Now().UTC())
-		if s.manager != nil && s.manager.logger != nil {
-			s.manager.logger.Info(
-				"shared session recovery keepalive stopped",
-				"channel_id", s.channel.ChannelID,
-				"guide_number", s.channel.GuideNumber,
-				"source_id", s.currentSourceID(),
-				"mode", keepaliveMode,
-				"keepalive_started_at", snapshot.StartedAt,
-				"keepalive_stopped_at", snapshot.StoppedAt,
-				"keepalive_duration", snapshot.Duration.String(),
-				"keepalive_bytes", snapshot.Bytes,
-				"keepalive_chunks", snapshot.Chunks,
-				"keepalive_rate_bytes_per_second", snapshot.RateBytesPerSecond,
-				"keepalive_expected_rate_bytes_per_second", snapshot.ExpectedRate,
-				"keepalive_realtime_multiplier", snapshot.RealtimeMultiplier,
-				"keepalive_guardrail_count", snapshot.GuardrailCount,
-				"keepalive_guardrail_reason", snapshot.GuardrailReason,
-				"emit_keepalive_to_live_transition", publishLiveTransition,
-			)
-		}
-		if publishLiveTransition {
-			_ = s.publishRecoveryTransitionBoundary("keepalive_to_live")
-		}
+		stopOnce.Do(func() {
+			publishLiveTransition := !graceTier
+			if len(emitLiveTransition) > 0 {
+				publishLiveTransition = emitLiveTransition[0] && !graceTier
+			}
+			cancelKeepalive()
+			<-doneCh
+			snapshot := s.completeRecoveryKeepalive(time.Now().UTC())
+			if s.manager != nil && s.manager.logger != nil {
+				s.manager.logger.Info(
+					"shared session recovery keepalive stopped",
+					"session_id", s.historySessionID,
+					"channel_id", s.channel.ChannelID,
+					"guide_number", s.channel.GuideNumber,
+					"source_id", s.currentSourceID(),
+					"source_selection_generation", s.currentSourceSelectionGeneration(),
+					"mode", keepaliveMode,
+					"keepalive_tier", keepaliveTierLabel(graceTier),
+					"keepalive_started_at", snapshot.StartedAt,
+					"keepalive_stopped_at", snapshot.StoppedAt,
+					"keepalive_duration", snapshot.Duration.String(),
+					"keepalive_bytes", snapshot.Bytes,
+					"keepalive_chunks", snapshot.Chunks,
+					"keepalive_rate_bytes_per_second", snapshot.RateBytesPerSecond,
+					"keepalive_expected_rate_bytes_per_second", snapshot.ExpectedRate,
+					"keepalive_realtime_multiplier", snapshot.RealtimeMultiplier,
+					"keepalive_guardrail_count", snapshot.GuardrailCount,
+					"keepalive_guardrail_reason", snapshot.GuardrailReason,
+					"emit_keepalive_to_live_transition", publishLiveTransition,
+				)
+			}
+			if publishLiveTransition {
+				_ = s.publishRecoveryTransitionBoundary("keepalive_to_live")
+			}
+		})
 	}
+}
+
+func keepaliveTierLabel(graceTier bool) string {
+	if graceTier {
+		return "grace"
+	}
+	return "full"
+}
+
+func max0int64(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+func max0int(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+func max0float64(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+const qualityFloorRecoveryReason = "quality_floor"
+
+// resolvedQualityFloor is the effective quality floor for one session: the
+// channel-level override (which for dynamic channels was populated from the
+// dynamic block at sync time) applied over the global defaults.
+type resolvedQualityFloor struct {
+	minBitrateBPS int64
+	minResolution int
+	minFPS        float64
+}
+
+func (s *sharedRuntimeSession) resolveQualityFloor() resolvedQualityFloor {
+	floor := resolvedQualityFloor{}
+	if s == nil || s.manager == nil {
+		return floor
+	}
+	floor.minBitrateBPS = s.manager.cfg.qualityFloorMinBitrateBPS
+	floor.minResolution = s.manager.cfg.qualityFloorMinResolution
+	floor.minFPS = s.manager.cfg.qualityFloorMinFPS
+	override := s.channel.QualityFloor
+	if override == nil {
+		return floor
+	}
+	if override.MinBitrateBPS != nil {
+		floor.minBitrateBPS = *override.MinBitrateBPS
+	}
+	if override.MinResolution != nil {
+		floor.minResolution = *override.MinResolution
+	}
+	if override.MinFPS != nil {
+		floor.minFPS = *override.MinFPS
+	}
+	return floor
+}
+
+func (f resolvedQualityFloor) enabled() bool {
+	return f.minBitrateBPS > 0 || f.minResolution > 0 || f.minFPS > 0
+}
+
+type qualityFloorViolation struct {
+	Metric   string  `json:"metric"`
+	Measured float64 `json:"measured"`
+	Floor    float64 `json:"floor"`
+}
+
+// evaluateQualityFloorProfile checks probed profile metrics against the
+// floor. Unknown metrics (zero values from the probe) are skipped so a
+// missing fps or bitrate reading never triggers a false recovery.
+func evaluateQualityFloorProfile(profile streamProfile, floor resolvedQualityFloor) *qualityFloorViolation {
+	if !floor.enabled() {
+		return nil
+	}
+	if floor.minResolution > 0 && profile.Height > 0 && float64(profile.Height) < float64(floor.minResolution) {
+		return &qualityFloorViolation{Metric: "resolution", Measured: float64(profile.Height), Floor: float64(floor.minResolution)}
+	}
+	if floor.minFPS > 0 && profile.FrameRate > 0 && profile.FrameRate < floor.minFPS {
+		return &qualityFloorViolation{Metric: "fps", Measured: profile.FrameRate, Floor: floor.minFPS}
+	}
+	if floor.minBitrateBPS > 0 && profile.BitrateBPS > 0 && float64(profile.BitrateBPS) < float64(floor.minBitrateBPS) {
+		return &qualityFloorViolation{Metric: "bitrate_bps", Measured: float64(profile.BitrateBPS), Floor: float64(floor.minBitrateBPS)}
+	}
+	return nil
+}
+
+// evaluateQualityFloorBitrate checks the live throughput estimate against the
+// bitrate floor. A zero estimate (startup, no bytes yet) never triggers.
+func evaluateQualityFloorBitrate(currentBitrateBPS int64, floor resolvedQualityFloor) *qualityFloorViolation {
+	if floor.minBitrateBPS <= 0 || currentBitrateBPS <= 0 {
+		return nil
+	}
+	if float64(currentBitrateBPS) < float64(floor.minBitrateBPS) {
+		return &qualityFloorViolation{Metric: "bitrate_bps", Measured: float64(currentBitrateBPS), Floor: float64(floor.minBitrateBPS)}
+	}
+	return nil
+}
+
+func (s *sharedRuntimeSession) triggerQualityFloorRecovery(source string, violation qualityFloorViolation) {
+	if s == nil || s.manager == nil || s.manager.logger == nil {
+		return
+	}
+	s.manager.logger.Warn(
+		"shared session quality floor violated",
+		"session_id", s.historySessionID,
+		"channel_id", s.channel.ChannelID,
+		"guide_number", s.channel.GuideNumber,
+		"guide_name", s.channel.GuideName,
+		"source_id", s.currentSourceID(),
+		"source_selection_generation", s.currentSourceSelectionGeneration(),
+		"evaluation_source", source,
+		"metric", violation.Metric,
+		"measured", violation.Measured,
+		"floor", violation.Floor,
+		"recovery_reason", qualityFloorRecoveryReason,
+	)
+	_ = s.requestManualRecovery(qualityFloorRecoveryReason)
+}
+
+// isQualityFloorManualRecovery reports whether a cycle-ending error is a
+// quality-floor recovery request. Unlike user-triggered manual recovery,
+// quality-floor recovery is a measured source failure and must demote the
+// offending source through normal source-health recording.
+func isQualityFloorManualRecovery(err error) bool {
+	reason, ok := manualRecoveryReason(err)
+	return ok && reason == qualityFloorRecoveryReason
+}
+
+func (s *sharedRuntimeSession) currentSoftGapActive() bool {
+	if s == nil {
+		return false
+	}
+	return s.currentSoftGapStatus().State != softGapInactive
+}
+
+// currentBitrateIfGraduated returns the live throughput estimate once the
+// source has graduated probation, zero otherwise, so startup bursts never
+// trigger the bitrate floor.
+func (s *sharedRuntimeSession) currentBitrateIfGraduated(now time.Time, bytesPublished int64) int64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sourceProbationOutcome != "graduated" {
+		return 0
+	}
+	return estimateCurrentBitrateBPS(now, s.lastSourceSelectedAt, bytesPublished, s.sourceSelectBytesBase)
 }
 
 func (s *sharedRuntimeSession) currentSourceID() int64 {
@@ -7153,9 +9103,11 @@ func (s *sharedRuntimeSession) requestManualRecovery(reason string) error {
 		if s.manager != nil && s.manager.logger != nil {
 			s.manager.logger.Info(
 				"shared session manual recovery requested",
+				"session_id", s.historySessionID,
 				"channel_id", channelID,
 				"guide_number", guideNumber,
 				"source_id", sourceID,
+				"source_selection_generation", s.currentSourceSelectionGeneration(),
 				"recovery_reason", normalizedReason,
 			)
 		}
@@ -7381,16 +9333,18 @@ func (s *sharedRuntimeSession) publishRecoveryTransitionBoundary(transition stri
 	if len(chunk) == 0 {
 		return nil
 	}
-	if err := s.publishChunk(chunk, time.Now().UTC()); err != nil {
+	if err := s.publishRecoveryChunk(chunk, time.Now().UTC()); err != nil {
 		return err
 	}
 
 	if s.manager != nil && s.manager.logger != nil {
 		s.manager.logger.Debug(
 			"shared session recovery keepalive transition boundary published",
+			"session_id", s.historySessionID,
 			"channel_id", s.channel.ChannelID,
 			"guide_number", s.channel.GuideNumber,
 			"source_id", s.currentSourceID(),
+			"source_selection_generation", s.currentSourceSelectionGeneration(),
 			"transition", strings.TrimSpace(transition),
 			"recovery_transition_strategy", s.manager.cfg.recoveryTransitionMode,
 			"recovery_transition_signals_applied", strings.TrimSpace(strings.Join(appliedSignals, ",")),
@@ -7473,9 +9427,11 @@ func (s *sharedRuntimeSession) runRecoverySlateAVKeepalive(ctx context.Context) 
 		if reason != "" {
 			s.manager.logger.Debug(
 				"shared session slate AV recovery filler profile normalized",
+				"session_id", s.historySessionID,
 				"channel_id", s.channel.ChannelID,
 				"guide_number", s.channel.GuideNumber,
 				"source_id", s.currentSourceID(),
+				"source_selection_generation", s.currentSourceSelectionGeneration(),
 				"normalization_reason", reason,
 				"original_resolution", formatResolution(rawProfile.Width, rawProfile.Height),
 				"original_width", rawProfile.Width,
@@ -7514,20 +9470,20 @@ func (s *sharedRuntimeSession) runRecoverySlateAVKeepalive(ctx context.Context) 
 					ChunkBytes:           s.manager.cfg.bufferChunkBytes,
 					PublishFlushInterval: s.manager.cfg.bufferFlushPeriod,
 					TSAlign188:           s.manager.cfg.bufferTSAlign188,
+					CloseTimeout:         s.manager.cfg.sessionDrainTimeout,
+					WaitForSourceClose:   true,
 				},
 				&recoveryKeepaliveChunkPublisher{session: s},
 			)
 			pumpErr := pump.Run(ctx, reader)
-			closeErr := s.closeSlateAVRecoveryReaderWithTimeoutWithLifecycleContext(
-				ctx,
-				reader,
-				s.manager.cfg.sessionDrainTimeout,
-			)
 			switch {
 			case pumpErr != nil:
-				lastErr = pumpErr
-			case closeErr != nil:
-				lastErr = fmt.Errorf("slate AV recovery filler process exit: %w", closeErr)
+				var closeErr *pumpSourceCloseError
+				if errors.As(pumpErr, &closeErr) {
+					lastErr = fmt.Errorf("slate AV recovery filler process exit: %w", closeErr.Unwrap())
+				} else {
+					lastErr = pumpErr
+				}
 			default:
 				lastErr = io.EOF
 			}
@@ -7541,9 +9497,11 @@ func (s *sharedRuntimeSession) runRecoverySlateAVKeepalive(ctx context.Context) 
 			if s.manager != nil && s.manager.logger != nil {
 				s.manager.logger.Warn(
 					"shared session slate AV keepalive exited; restarting once",
+					"session_id", s.historySessionID,
 					"channel_id", s.channel.ChannelID,
 					"guide_number", s.channel.GuideNumber,
 					"source_id", s.currentSourceID(),
+					"source_selection_generation", s.currentSourceSelectionGeneration(),
 					"attempt", attempt,
 					"error", lastErr,
 				)
@@ -7601,17 +9559,18 @@ func (s *sharedRuntimeSession) closeSlateAVRecoveryReaderWithTimeoutWithLifecycl
 		if err != nil && s != nil && s.manager != nil && s.manager.logger != nil {
 			if shouldLog, coalesced := s.shouldEmitSlateAVCloseWarn(time.Now()); shouldLog {
 				stats := closeWithTimeoutStatsSnapshot()
-				closeErrorType := "non_timeout"
+				closeErrorType := slateAVCloseErrorType(err, lifecycleCtx)
 				logFn := s.manager.logger.Warn
-				if shouldDowngradeSlateAVCloseErrorToDebug(err, lifecycleCtx) {
-					closeErrorType = "non_timeout_benign_fontconfig_canceled"
+				if closeErrorType != "non_timeout" {
 					logFn = s.manager.logger.Debug
 				}
 				fields := []any{
+					"session_id", s.historySessionID,
 					"close_error_type", closeErrorType,
 					"channel_id", s.channel.ChannelID,
 					"guide_number", s.channel.GuideNumber,
 					"source_id", s.currentSourceID(),
+					"source_selection_generation", s.currentSourceSelectionGeneration(),
 					"error", err,
 					"close_started", stats.Started,
 					"close_retried", stats.Retried,
@@ -7646,10 +9605,12 @@ func (s *sharedRuntimeSession) closeSlateAVRecoveryReaderWithTimeoutWithLifecycl
 			stats := closeWithTimeoutStatsSnapshot()
 			s.manager.logger.Warn(
 				"shared session slate AV close error",
+				"session_id", s.historySessionID,
 				"close_error_type", "timeout",
 				"channel_id", s.channel.ChannelID,
 				"guide_number", s.channel.GuideNumber,
 				"source_id", s.currentSourceID(),
+				"source_selection_generation", s.currentSourceSelectionGeneration(),
 				"timeout", timeout,
 				"error", timeoutErr,
 				"close_started", stats.Started,
@@ -7696,9 +9657,11 @@ func (s *sharedRuntimeSession) recordRecoveryKeepaliveFallback(fromMode, toMode 
 	if s.manager != nil && s.manager.logger != nil {
 		s.manager.logger.Warn(
 			"shared session recovery keepalive fallback",
+			"session_id", s.historySessionID,
 			"channel_id", s.channel.ChannelID,
 			"guide_number", s.channel.GuideNumber,
 			"source_id", s.currentSourceID(),
+			"source_selection_generation", s.currentSourceSelectionGeneration(),
 			"from_mode", strings.TrimSpace(fromMode),
 			"to_mode", strings.TrimSpace(toMode),
 			"fallback_count", fallbackCount,
@@ -7732,9 +9695,11 @@ func (s *sharedRuntimeSession) recordRecoveryTransitionFallback(fromMode, toMode
 	if s.manager != nil && s.manager.logger != nil {
 		s.manager.logger.Warn(
 			"shared session recovery transition fallback",
+			"session_id", s.historySessionID,
 			"channel_id", s.channel.ChannelID,
 			"guide_number", s.channel.GuideNumber,
 			"source_id", s.currentSourceID(),
+			"source_selection_generation", s.currentSourceSelectionGeneration(),
 			"from_mode", strings.TrimSpace(fromMode),
 			"to_mode", strings.TrimSpace(toMode),
 			"fallback_count", fallbackCount,
@@ -7932,6 +9897,7 @@ func (s *sharedRuntimeSession) finish(err error) {
 	s.manager.removeSession(s.channel.ChannelID, s)
 
 	fields := []any{
+		"session_id", s.historySessionID,
 		"channel_id", s.channel.ChannelID,
 		"guide_number", s.channel.GuideNumber,
 		"source_id", sourceID,
@@ -7957,6 +9923,11 @@ func (s *sharedRuntimeSession) stats() SharedSessionStats {
 	pumpStats := PumpStats{}
 	if s.pump != nil {
 		pumpStats = s.pump.Stats()
+	}
+	softGap := s.currentSoftGapStatus()
+	probationTarget := ""
+	if s.manager != nil {
+		probationTarget = s.manager.cfg.cycleFailureMinHealth.String()
 	}
 
 	s.mu.Lock()
@@ -8020,6 +9991,7 @@ func (s *sharedRuntimeSession) stats() SharedSessionStats {
 	}
 
 	return SharedSessionStats{
+		SessionID:                               s.historySessionID,
 		TunerID:                                 tunerID,
 		PlaylistSourceID:                        playlistSourceID,
 		PlaylistSourceName:                      playlistSourceName,
@@ -8028,6 +10000,13 @@ func (s *sharedRuntimeSession) stats() SharedSessionStats {
 		GuideNumber:                             s.channel.GuideNumber,
 		GuideName:                               s.channel.GuideName,
 		SourceID:                                s.sourceID,
+		SourceSelectionGeneration:               s.sourceSelectionGeneration,
+		SourceProbationary:                      !s.sourceProbationCompleted && s.sourceProbationGeneration == s.sourceSelectionGeneration,
+		SourceProbationStartedAt:                s.sourceProbationStartedAt,
+		SourceProbationHealthySince:             s.sourceProbationHealthySince,
+		SourceProbationTarget:                   probationTarget,
+		SourceProbationGraduatedAt:              s.sourceProbationGraduatedAt,
+		SourceProbationOutcome:                  s.sourceProbationOutcome,
 		SourceItemKey:                           s.sourceItemKey,
 		SourceStreamURL:                         s.sourceStreamURL,
 		SourceStartupProbeRawBytes:              s.sourceStartupProbeRawBytes,
@@ -8070,6 +10049,12 @@ func (s *sharedRuntimeSession) stats() SharedSessionStats {
 		SubscriberWriteBlockedDurationUS:        subscriberWriteBlockedDurationUS,
 		SubscriberWriteBlockedDurationMS:        subscriberWriteBlockedDurationMS,
 		StallCount:                              s.stallCount,
+		SoftGapActive:                           softGap.State == softGapActive || softGap.State == softGapResuming,
+		SoftGapGeneration:                       softGap.Generation,
+		SoftGapStartedAt:                        softGap.StartedAt,
+		SoftGapSelfRecoveredCount:               softGap.SelfRecoveredCount,
+		SoftGapEscalatedCount:                   softGap.EscalatedCount,
+		SoftGapEndedCount:                       softGap.EndedCount,
 		RecoveryCycle:                           s.recoveryCycle,
 		RecoveryReason:                          s.recoveryReason,
 		RecoveryTransitionMode:                  s.recoveryTransitionMode,
@@ -8389,6 +10374,10 @@ func normalizeSessionManagerConfig(cfg SessionManagerConfig) sessionManagerConfi
 	if stallDetect <= 0 {
 		stallDetect = defaultSharedStallDetect
 	}
+	stallFailoverGrace := cfg.StallFailoverGrace
+	if stallFailoverGrace < 0 {
+		stallFailoverGrace = defaultSharedStallFailoverGrace
+	}
 
 	stallHardDeadline := cfg.StallHardDeadline
 	if stallHardDeadline <= 0 {
@@ -8411,6 +10400,10 @@ func normalizeSessionManagerConfig(cfg SessionManagerConfig) sessionManagerConfi
 	cycleFailureMinHealth := cfg.CycleFailureMinHealth
 	if cycleFailureMinHealth < 0 {
 		cycleFailureMinHealth = defaultSharedCycleFailureMinHealth
+	}
+	sourceProfileFreshness := cfg.SourceProfileFreshness
+	if sourceProfileFreshness <= 0 {
+		sourceProfileFreshness = defaultSharedSourceProfileFreshness
 	}
 
 	upstreamOverlimitCooldown := cfg.UpstreamOverlimitCooldown
@@ -8468,6 +10461,14 @@ func normalizeSessionManagerConfig(cfg SessionManagerConfig) sessionManagerConfi
 		recoveryFillerMode = recoveryFillerModeSlateAV
 	default:
 		recoveryFillerMode = defaultSharedRecoveryFillerMode
+	}
+	recoveryFillerGraceMode := strings.ToLower(strings.TrimSpace(cfg.RecoveryFillerGraceMode))
+	switch recoveryFillerGraceMode {
+	case "":
+		recoveryFillerGraceMode = defaultSharedRecoveryFillerGraceMode
+	case recoveryFillerModeNull, recoveryFillerModePSI, recoveryFillerGraceModeNone:
+	default:
+		recoveryFillerGraceMode = defaultSharedRecoveryFillerGraceMode
 	}
 	recoveryTransitionMode := defaultSharedRecoveryTransitionMode
 	recoveryFillerText := strings.TrimSpace(cfg.RecoveryFillerText)
@@ -8580,17 +10581,23 @@ func normalizeSessionManagerConfig(cfg SessionManagerConfig) sessionManagerConfi
 		bufferFlushPeriod:                    bufferFlushPeriod,
 		bufferTSAlign188:                     bufferTSAlign188,
 		stallDetect:                          stallDetect,
+		stallFailoverGrace:                   stallFailoverGrace,
 		stallHardDeadline:                    stallHardDeadline,
 		stallPolicy:                          stallPolicy,
 		stallMaxFailoversPerTry:              stallMaxFailovers,
 		cycleFailureMinHealth:                cycleFailureMinHealth,
+		sourceProfileFreshness:               sourceProfileFreshness,
 		recoveryFillerEnabled:                recoveryFillerEnabled,
 		recoveryFillerMode:                   recoveryFillerMode,
+		recoveryFillerGraceMode:              recoveryFillerGraceMode,
 		recoveryFillerInterval:               recoveryFillerInterval,
 		recoveryTransitionMode:               recoveryTransitionMode,
 		recoveryFillerText:                   recoveryFillerText,
 		recoveryFillerEnableAudio:            cfg.RecoveryFillerEnableAudio,
 		recoverySlateAVFactory:               defaultSlateAVProducerFactory,
+		qualityFloorMinBitrateBPS:            max0int64(cfg.QualityFloorMinBitrateBPS),
+		qualityFloorMinResolution:            max0int(cfg.QualityFloorMinResolution),
+		qualityFloorMinFPS:                   max0float64(cfg.QualityFloorMinFPS),
 		subscriberJoinLagBytes:               joinLagBytes,
 		subscriberSlowPolicy:                 slowPolicy,
 		subscriberMaxBlockedWrite:            maxBlockedWrite,

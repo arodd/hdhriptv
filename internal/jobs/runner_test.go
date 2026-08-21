@@ -17,6 +17,7 @@ type memoryStore struct {
 	nextID             int64
 	runs               map[int64]Run
 	progressWriteCount map[int64]int
+	lastScheduled      map[string]int64
 }
 
 func newMemoryStore() *memoryStore {
@@ -62,7 +63,7 @@ func (m *memoryStore) UpdateRunProgress(_ context.Context, runID int64, progress
 	return nil
 }
 
-func (m *memoryStore) FinishRun(_ context.Context, runID int64, status, errText, summary string, finishedAt int64) error {
+func (m *memoryStore) FinishRun(_ context.Context, runID int64, status, errText, summary string, progressCur, progressMax int, finishedAt int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -74,8 +75,26 @@ func (m *memoryStore) FinishRun(_ context.Context, runID int64, status, errText,
 	run.FinishedAt = finishedAt
 	run.ErrorMessage = errText
 	run.Summary = summary
+	run.ProgressCur = progressCur
+	run.ProgressMax = progressMax
 	m.runs[runID] = run
 	return nil
+}
+
+func (m *memoryStore) RecordScheduledSuccess(_ context.Context, jobName string, finishedAt int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastScheduled == nil {
+		m.lastScheduled = make(map[string]int64)
+	}
+	m.lastScheduled[jobName] = finishedAt
+	return nil
+}
+
+func (m *memoryStore) LatestScheduledSuccess(_ context.Context, jobName string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastScheduled[jobName], nil
 }
 
 func (m *memoryStore) GetRun(_ context.Context, runID int64) (Run, error) {
@@ -220,6 +239,35 @@ func TestRunnerRejectsLateRunContextUpdatesAfterFinish(t *testing.T) {
 	}
 	if finalRun.ProgressCur != 1 || finalRun.ProgressMax != 2 {
 		t.Fatalf("final progress = %d/%d, want 1/2", finalRun.ProgressCur, finalRun.ProgressMax)
+	}
+}
+
+func TestRunnerPersistsFinalInMemoryProgressOnTerminalization(t *testing.T) {
+	store := newMemoryStore()
+	runner, err := NewRunner(store)
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+
+	runID, err := runner.Start(context.Background(), JobPlaylistSync, TriggerManual, func(_ context.Context, run *RunContext) error {
+		if err := run.setProgressInMemory(4, 5); err != nil {
+			return err
+		}
+		return run.SetSummary(context.Background(), "nearly complete")
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	run := waitForRunDone(t, runner, runID)
+	if run.Status != StatusSuccess {
+		t.Fatalf("status = %q, want %q", run.Status, StatusSuccess)
+	}
+	if run.ProgressCur != 4 || run.ProgressMax != 5 {
+		t.Fatalf("progress = %d/%d, want 4/5", run.ProgressCur, run.ProgressMax)
+	}
+	if run.Summary != "nearly complete" {
+		t.Fatalf("summary = %q, want %q", run.Summary, "nearly complete")
 	}
 }
 
@@ -476,11 +524,11 @@ func (c *closableMemoryStore) isClosed() bool {
 	return c.closed
 }
 
-func (c *closableMemoryStore) FinishRun(ctx context.Context, runID int64, status, errText, summary string, finishedAt int64) error {
+func (c *closableMemoryStore) FinishRun(ctx context.Context, runID int64, status, errText, summary string, progressCur, progressMax int, finishedAt int64) error {
 	if c.isClosed() {
 		return fmt.Errorf("sql: database is closed")
 	}
-	return c.memoryStore.FinishRun(ctx, runID, status, errText, summary, finishedAt)
+	return c.memoryStore.FinishRun(ctx, runID, status, errText, summary, progressCur, progressMax, finishedAt)
 }
 
 func (c *closableMemoryStore) CreateRun(ctx context.Context, jobName, triggeredBy string, startedAt int64) (int64, error) {

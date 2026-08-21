@@ -44,7 +44,7 @@ Impact on related tables:
 Before hashing, stream URLs are normalized (`normalizedURLForKey`):
 
 - Parse the URL; if valid, remove fragment data
-- Drop volatile auth/session query keys (`token`, `auth*`, `sig*`, `session*`, `expires*`)
+- Drop volatile auth/session query keys (`token`, `auth_token`, `authorization`, `hdnts`, `hmssign`, `wmsauthsign`, and delimiter/camel-case tokenized variants containing `sig`, `session`, `expires`, `auth`, or `jwt`) while preserving stable keys such as `author`, `authority`, and `authorization_type`
 - Keep non-volatile query parameters in deterministic key/value order
 - Reconstruct as `scheme://host/path` (plus normalized query when retained)
 - If unparseable, fall back to whitespace-trimmed raw value
@@ -165,7 +165,7 @@ The catalog of parsed M3U entries. Primary table for the channel catalog.
 | `tvg_logo` | TEXT | | Logo URL from `tvg-logo` attribute |
 | `attrs_json` | TEXT | NOT NULL | Full M3U attributes as JSON object |
 | `first_seen_at` | INTEGER | | Unix nanos when item first appeared |
-| `last_seen_at` | INTEGER | | Unix nanos of most recent refresh containing this item |
+| `last_seen_at` | INTEGER | | Unix nanos of the most recent refresh that inserted, reactivated, or materially changed this item; unchanged active rows are not rewritten solely to advance this timestamp |
 | `active` | INTEGER | NOT NULL DEFAULT 1 | 1 = present in latest refresh, 0 = absent |
 | `updated_at` | INTEGER | NOT NULL DEFAULT 0 | Legacy compatibility column |
 
@@ -404,16 +404,25 @@ The helper `addColumnIfMissing(table, column, alterSQL)` uses `PRAGMA table_info
 
 ## Non-Destructive Refresh
 
-Playlist refresh (`upsertPlaylistItemsStream` / `upsertPlaylistItemsStreamForSource`) follows a non-destructive, source-scoped pattern:
+Playlist refresh (`UpsertPlaylistItemsForSource`) follows a non-destructive, source-scoped pattern:
 
 ```
 BEGIN TRANSACTION
-  1. For each item in the incoming stream:
-     - UPSERT into playlist_items with ON CONFLICT(item_key) DO UPDATE
-     - Set playlist_source_id, active=1, update last_seen_at to current refresh mark
+  0. Clear a transaction-local temporary playlist_refresh_seen table
+  1. For each item in the already-fetched source batch:
+     - INSERT new playlist_items rows
+     - UPDATE existing playlist_items rows only when metadata/source/active state changed
+     - Set active=1 and update last_seen_at only for inserted, reactivated, or changed rows
+     - Accumulate item_key for a 256-key multi-row playlist_refresh_seen insert
   2. Mark items NOT seen in this refresh as inactive (source-scoped):
      UPDATE playlist_items SET active=0
-       WHERE playlist_source_id = ? AND last_seen_at <> ? AND active <> 0
+       WHERE playlist_source_id = ?
+         AND active <> 0
+         AND NOT EXISTS (
+           SELECT 1
+           FROM playlist_refresh_seen seen
+           WHERE seen.item_key = playlist_items.item_key
+         )
 COMMIT
 ```
 
@@ -422,7 +431,7 @@ Key properties:
 - **Never deletes rows**: Items that disappear from a playlist are marked `active=0`, preserving history and foreign key references from `channel_sources`
 - **Upsert semantics**: Existing items get their metadata updated; new items are inserted
 - **Atomic refresh**: The entire refresh runs in a single transaction -- either all items are updated or none are
-- **Timestamp-based marking**: Uses a nanosecond-precision refresh mark to distinguish "seen in this refresh" from "not seen"
+- **Seen-set marking**: Uses a temporary transaction-local seen table to distinguish "seen in this refresh" from "not seen" without rewriting unchanged active rows
 - **Source-scoped deactivation**: Inactive marking is scoped to the source being refreshed (`playlist_source_id = ?`), preventing one failing source from deactivating items from other sources
 
 ## Query Patterns
@@ -470,9 +479,15 @@ Pagination is endpoint/method specific:
 
 Results are ordered deterministically: `ORDER BY group_name ASC, name ASC, item_key ASC` for catalog items; `ORDER BY order_index ASC` for channels.
 
-### Streaming Upsert
+### Batch Upsert
 
-Playlist refresh uses `UpsertPlaylistItemsStream`, which accepts an `ItemStream` callback function. Items are processed one at a time within a single prepared statement inside a transaction, keeping memory usage bounded regardless of playlist size.
+Production refresh uses `UpsertPlaylistItemsForSource` after the capped HTTP
+response has been fully parsed and closed. Items are upserted one at a time
+with a prepared statement inside one transaction, while seen keys are inserted
+in 256-row batches. The parsed `[]playlist.Item` remains resident for the
+transaction, so ingest memory is O(items) per concurrent source refresh; see
+[CATALOG-PIPELINE.md](CATALOG-PIPELINE.md) for the concurrency and wire-cap
+memory profile.
 
 ### Catalog Filter Iteration (Keyset Pagination)
 

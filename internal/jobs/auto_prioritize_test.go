@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -267,6 +269,36 @@ func (b *blockingAnalyzer) Analyze(ctx context.Context, _ string) (analyzer.Metr
 	}
 	<-ctx.Done()
 	return analyzer.Metrics{}, ctx.Err()
+}
+
+type gatedAnalyzer struct {
+	started chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+	metrics analyzer.Metrics
+}
+
+func (a *gatedAnalyzer) Analyze(ctx context.Context, _ string) (analyzer.Metrics, error) {
+	if a != nil && a.started != nil {
+		a.once.Do(func() {
+			close(a.started)
+		})
+	}
+	select {
+	case <-ctx.Done():
+		return analyzer.Metrics{}, ctx.Err()
+	case <-a.release:
+		return a.metrics, nil
+	}
+}
+
+func writeAutoPrioritizeExecutable(t *testing.T, dir, name, contents string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(contents), 0o755); err != nil {
+		t.Fatalf("WriteFile(%s) error = %v", path, err)
+	}
+	return path
 }
 
 type fakeTunerUsage struct {
@@ -1046,6 +1078,181 @@ func TestAutoPrioritizeJobFailedProbeDoesNotPersistSourceProfiles(t *testing.T) 
 	}
 }
 
+func TestAutoPrioritizeJobReplaceAnalyzerAppliesToNextRunOnly(t *testing.T) {
+	releaseFirstProbe := make(chan struct{})
+	firstAnalyzer := &gatedAnalyzer{
+		started: make(chan struct{}),
+		release: releaseFirstProbe,
+		metrics: analyzer.Metrics{
+			Width:      640,
+			Height:     360,
+			FPS:        30,
+			BitrateBPS: 1_000_000,
+		},
+	}
+	secondAnalyzer := &fakeAnalyzer{
+		results: map[string]analyzer.Metrics{
+			"http://example.com/a": {
+				Width:      1920,
+				Height:     1080,
+				FPS:        60,
+				BitrateBPS: 5_000_000,
+			},
+		},
+	}
+	channelsStore := &fakeAutoChannels{
+		channels: []channels.Channel{{ChannelID: 1, Enabled: true}},
+		sources: map[int64][]channels.Source{
+			1: {
+				{SourceID: 11, ChannelID: 1, ItemKey: "src:a", StreamURL: "http://example.com/a", Enabled: true, PriorityIndex: 0},
+			},
+		},
+	}
+	metricsStore := &fakeMetricsStore{}
+
+	job, err := NewAutoPrioritizeJob(
+		&fakeAutoSettings{},
+		channelsStore,
+		metricsStore,
+		firstAnalyzer,
+		AutoPrioritizeOptions{},
+	)
+	if err != nil {
+		t.Fatalf("NewAutoPrioritizeJob() error = %v", err)
+	}
+
+	store := newMemoryStore()
+	runner, err := NewRunner(store)
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+
+	runID, err := runner.Start(context.Background(), JobAutoPrioritize, TriggerManual, job.Run)
+	if err != nil {
+		t.Fatalf("Start(run1) error = %v", err)
+	}
+
+	select {
+	case <-firstAnalyzer.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first analyzer to start")
+	}
+
+	if err := job.ReplaceAnalyzer(secondAnalyzer); err != nil {
+		t.Fatalf("ReplaceAnalyzer() error = %v", err)
+	}
+	close(releaseFirstProbe)
+
+	run1 := waitForRunDone(t, runner, runID)
+	if run1.Status != StatusSuccess {
+		t.Fatalf("run1 status = %q, want %q", run1.Status, StatusSuccess)
+	}
+
+	metricsStore.mu.Lock()
+	run1Metric := metricsStore.metrics["src:a"]
+	run1Metric.AnalyzedAt = time.Now().UTC().Add(-25 * time.Hour).Unix()
+	metricsStore.metrics["src:a"] = run1Metric
+	metricsStore.mu.Unlock()
+
+	if run1Metric.Width != 640 || run1Metric.Height != 360 {
+		t.Fatalf("run1 metric resolution = %dx%d, want 640x360 from initial analyzer", run1Metric.Width, run1Metric.Height)
+	}
+
+	runID, err = runner.Start(context.Background(), JobAutoPrioritize, TriggerManual, job.Run)
+	if err != nil {
+		t.Fatalf("Start(run2) error = %v", err)
+	}
+	run2 := waitForRunDone(t, runner, runID)
+	if run2.Status != StatusSuccess {
+		t.Fatalf("run2 status = %q, want %q", run2.Status, StatusSuccess)
+	}
+
+	metricsStore.mu.Lock()
+	run2Metric := metricsStore.metrics["src:a"]
+	metricsStore.mu.Unlock()
+	if run2Metric.Width != 1920 || run2Metric.Height != 1080 {
+		t.Fatalf("run2 metric resolution = %dx%d, want 1920x1080 from replacement analyzer", run2Metric.Width, run2Metric.Height)
+	}
+
+	secondAnalyzer.mu.Lock()
+	replacementCalls := secondAnalyzer.calls["http://example.com/a"]
+	secondAnalyzer.mu.Unlock()
+	if replacementCalls != 1 {
+		t.Fatalf("replacement analyzer calls = %d, want 1", replacementCalls)
+	}
+}
+
+func TestAutoPrioritizeJobPersistsSanitizedAnalyzerFailures(t *testing.T) {
+	tmp := t.TempDir()
+	ffprobePath := writeAutoPrioritizeExecutable(t, tmp, "ffprobe-fail.sh", `#!/usr/bin/env bash
+echo "provider rejected https://provider.example/live/channel.ts?token=secret-token" >&2
+exit 1
+`)
+	streamAnalyzer, err := analyzer.NewFFmpegAnalyzer(analyzer.Config{
+		FFprobePath:  ffprobePath,
+		BitrateMode:  analyzer.BitrateModeMetadata,
+		ProbeTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewFFmpegAnalyzer() error = %v", err)
+	}
+
+	channelsStore := &fakeAutoChannels{
+		channels: []channels.Channel{{ChannelID: 1, Enabled: true}},
+		sources: map[int64][]channels.Source{
+			1: {
+				{SourceID: 11, ChannelID: 1, ItemKey: "src:a", StreamURL: "http://example.com/a", Enabled: true, PriorityIndex: 0},
+			},
+		},
+	}
+	metricsStore := &fakeMetricsStore{}
+
+	job, err := NewAutoPrioritizeJob(
+		&fakeAutoSettings{},
+		channelsStore,
+		metricsStore,
+		streamAnalyzer,
+		AutoPrioritizeOptions{},
+	)
+	if err != nil {
+		t.Fatalf("NewAutoPrioritizeJob() error = %v", err)
+	}
+
+	store := newMemoryStore()
+	runner, err := NewRunner(store)
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+
+	runID, err := runner.Start(context.Background(), JobAutoPrioritize, TriggerManual, job.Run)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	run := waitForRunDone(t, runner, runID)
+	if run.Status != StatusSuccess {
+		t.Fatalf("run status = %q, want %q", run.Status, StatusSuccess)
+	}
+
+	metricsStore.mu.Lock()
+	metric, ok := metricsStore.metrics["src:a"]
+	metricsStore.mu.Unlock()
+	if !ok {
+		t.Fatal("expected cached metric for src:a")
+	}
+	if !strings.Contains(metric.Error, "ffprobe failed") {
+		t.Fatalf("metric error = %q, want ffprobe failure prefix", metric.Error)
+	}
+	if strings.Contains(metric.Error, "secret-token") {
+		t.Fatalf("metric error = %q, expected token redaction", metric.Error)
+	}
+	if strings.Contains(metric.Error, "https://provider.example/live/channel.ts?token=secret-token") {
+		t.Fatalf("metric error = %q, expected URL redaction", metric.Error)
+	}
+	if !strings.Contains(metric.Error, "https://provider.example/<redacted>") {
+		t.Fatalf("metric error = %q, want redacted URL marker", metric.Error)
+	}
+}
+
 func TestAutoPrioritizeJobSummaryIncludesErrorBuckets(t *testing.T) {
 	channelsStore := &fakeAutoChannels{
 		channels: []channels.Channel{{ChannelID: 1, Enabled: true}},
@@ -1305,6 +1512,69 @@ func TestAutoPrioritizeJobCachesHTTP404FailureAndSkipsReprobeWithinRetryWindow(t
 	callOrder, _ := analyzerFake.calls()
 	if len(callOrder) != 1 {
 		t.Fatalf("analyzer call count = %d, want 1 across two runs when retry window is active", len(callOrder))
+	}
+}
+
+func TestAutoPrioritizeJobTreatsEmptyStreamURLAsPersistedAnalysisFailure(t *testing.T) {
+	channelsStore := &fakeAutoChannels{
+		channels: []channels.Channel{{ChannelID: 1, Enabled: true}},
+		sources: map[int64][]channels.Source{
+			1: {
+				{SourceID: 11, ChannelID: 1, ItemKey: "src:empty", StreamURL: "", Enabled: true, PriorityIndex: 0},
+			},
+		},
+	}
+	metricsStore := &fakeMetricsStore{}
+	analyzerFake := &fakeAnalyzer{}
+
+	job, err := NewAutoPrioritizeJob(
+		&fakeAutoSettings{},
+		channelsStore,
+		metricsStore,
+		analyzerFake,
+		AutoPrioritizeOptions{},
+	)
+	if err != nil {
+		t.Fatalf("NewAutoPrioritizeJob() error = %v", err)
+	}
+
+	store := newMemoryStore()
+	runner, err := NewRunner(store)
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+
+	runID, err := runner.Start(context.Background(), JobAutoPrioritize, TriggerManual, job.Run)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	run := waitForRunDone(t, runner, runID)
+	if run.Status != StatusSuccess {
+		t.Fatalf("run status = %q, want %q", run.Status, StatusSuccess)
+	}
+	if !strings.Contains(run.Summary, "analysis_errors=1") {
+		t.Fatalf("run summary = %q, want one analysis error", run.Summary)
+	}
+	buckets := ParseAnalysisErrorBuckets(run.Summary)
+	if buckets["stream_url_empty"] != 1 {
+		t.Fatalf("stream_url_empty bucket = %d, want 1", buckets["stream_url_empty"])
+	}
+
+	metricsStore.mu.Lock()
+	metric, ok := metricsStore.metrics["src:empty"]
+	metricsStore.mu.Unlock()
+	if !ok {
+		t.Fatal("expected persisted metric for empty stream URL")
+	}
+	if metric.Error != "stream URL is empty" {
+		t.Fatalf("metric error = %q, want %q", metric.Error, "stream URL is empty")
+	}
+
+	analyzerFake.mu.Lock()
+	callCount := len(analyzerFake.calls)
+	analyzerFake.mu.Unlock()
+	if callCount != 0 {
+		t.Fatalf("analyzer call count = %d, want 0", callCount)
 	}
 }
 

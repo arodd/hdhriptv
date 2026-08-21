@@ -89,7 +89,7 @@ The deferred block in `run()`:
 3. Releases the run cancel and per-name lock **before** persisting terminal
    state so that `IsRunning()` cannot outlive a non-running persisted status.
 4. Calls `store.FinishRun(...)` with the final status, error text, summary,
-   and finished timestamp.
+   final progress counters, and finished timestamp.
 
 `Runner.Close()` prevents new runs (`closed = true`), cancels all active
 runs with `ErrRunnerClosed`, and blocks on `wg.Wait()` until every in-flight
@@ -114,7 +114,7 @@ The `Store` interface (`internal/jobs/store.go`) defines persistence:
 type Store interface {
     CreateRun(ctx, jobName, triggeredBy, startedAt) (int64, error)
     UpdateRunProgress(ctx, runID, progressCur, progressMax, summary) error
-    FinishRun(ctx, runID, status, errText, summary, finishedAt) error
+    FinishRun(ctx, runID, status, errText, summary, progressCur, progressMax, finishedAt) error
     GetRun(ctx, runID) (Run, error)
     ListRuns(ctx, jobName, limit, offset) ([]Run, error)
 }
@@ -144,7 +144,8 @@ The default remains sequential (`playlist_sync_source_concurrency=1`).
    `PlaylistRefresher.RefreshForSource(ctx, source)` which fetches, parses,
    applies item-key namespacing for non-primary sources
    (`ps:<source_key>:<base_key>`), and runs source-scoped catalog
-   upsert/deactivation. Records per-source outcome (item count, error),
+   upsert/deactivation only after the capped response body is fully read.
+   Records per-source outcome (item count, error),
    and emits per-source Prometheus metrics (sync duration, errors, items).
 3. **Reconcile** — calls `PlaylistReconciler.Reconcile(ctx, onProgress)`.
    Progress is reported per-channel with throttled persistence (every 5
@@ -167,23 +168,76 @@ is met:
 - The progress counter has reached `progressMax` (always persist on completion).
 
 For playlist sync: `persistEvery = 5`, `persistInterval = 1s`.
+Terminal run persistence also writes the final in-memory `progress_cur` and
+`progress_max` snapshot atomically with the terminal status so canceled/error
+runs do not leave stale counters behind the last throttled write.
 
 ### Summary Format
 
-On completion the run summary is set to a key=value string:
+On completion the playlist-sync run summary is a JSON document encoded into the
+`job_runs.summary` string column. Schema version `2` is the current contract:
 
-```
-playlist_sources attempted=N succeeded=M failed=K
-requested_source_id=... playlist_source_results=<source1>:items=N,<source2>:err=...;
-channels processed=X/Y; added_sources=A;
-existing_sources=E; dynamic_blocks=B enabled=E added=A updated=U
-retained=R removed=R truncated=T; dynamic_channels=C; dynamic_added=A;
-dynamic_removed=R; dvr_lineup_reloaded=bool; dvr_lineup_reload_status=S;
-dvr_lineup_reload_skip_reason=R
+```json
+{
+  "schema_version": 2,
+  "requested_source_id": "2",
+  "sources": {
+    "attempted": 1,
+    "succeeded": 1,
+    "failed": 0,
+    "outcomes": [
+      {
+        "source_id": 2,
+        "source_key": "backup",
+        "source_name": "Backup Feed",
+        "status": "success",
+        "items": 187
+      }
+    ]
+  },
+  "refresh": {
+    "items": 187
+  },
+  "reconcile": {
+    "channels_processed": 42,
+    "channels_total": 42,
+    "sources_added": 4,
+    "sources_existing": 38,
+    "dynamic_blocks": 9,
+    "dynamic_blocks_enabled": 8,
+    "dynamic_added": 3,
+    "dynamic_updated": 5,
+    "dynamic_retained": 12,
+    "dynamic_removed": 1,
+    "dynamic_truncated": 0,
+    "dynamic_channels": 20,
+    "dynamic_sources_added": 6,
+    "dynamic_sources_removed": 2,
+    "dynamic_name_updates": 1
+  },
+  "dvr_lineup": {
+    "reloaded": true,
+    "status": "reloaded",
+    "skip_reason": ""
+  },
+  "failure": null
+}
 ```
 
-`dvr_lineup_reload_skip_reason` carries compact provider-scoped detail for
-both skipped providers and provider-local reload/build failures.
+Fields:
+
+- `schema_version` distinguishes future incompatible summary revisions.
+- `requested_source_id` is a string and is empty for all-source runs.
+- `sources.outcomes[]` reports one row per attempted playlist source with
+  `status=success|error`, `items` on success, and `error` on failure.
+- `refresh.items` is the total catalog item count refreshed across successful
+  sources.
+- `reconcile` is omitted when reconcile never started.
+- `dvr_lineup.status` is one of `disabled`, `reloaded`, `partial`, `failed`,
+  `skipped`, or `unknown`; `skip_reason` carries compact provider-scoped detail
+  for skipped providers and provider-local reload/build failures.
+- `failure` is omitted on success and otherwise records the terminal phase
+  (`refresh`, `count_channels`, or `reconcile`) plus the surfaced error text.
 
 ## Auto-Prioritize Job
 
@@ -319,7 +373,7 @@ Disabled sources are appended after all enabled sources.
 | `BitrateBPS` | int64   | Measured or metadata bitrate           |
 | `VariantBPS` | int64   | HLS variant bitrate from stream tags   |
 | `ScoreHint`  | float64 | Reserved quality score hint (field exists but is not currently populated by the analyzer pipeline) |
-| `Error`      | string  | Probe error message (empty on success) |
+| `Error`      | string  | Sanitized probe error message (empty on success) |
 
 Default freshness: `DefaultMetricsFreshness = 24h`,
 `DefaultErrorRetry = 30min`.
@@ -371,7 +425,7 @@ top_n_per_channel=N limited_channels=N
 
 The playlist subsystem types used by catalog refresh are documented in
 [CATALOG-PIPELINE.md](CATALOG-PIPELINE.md) under "Playlist Management":
-`Item`, `ItemStream`, `Group`, and `Query`.
+`Item`, `Group`, and `Query`.
 
 ## Stream Analyzer
 
@@ -548,6 +602,16 @@ The `Result` struct tracks:
 | `analyzer.autoprioritize.enabled_only`      | bool   | true    | Only analyze enabled sources               |
 | `analyzer.autoprioritize.top_n_per_channel` | int    | 0       | Limit sources per channel (0 = all, max 100) |
 
+Probe-affecting analyzer settings (`analyzer.probe.timeout_ms`,
+`analyzer.probe.analyzeduration_us`, `analyzer.probe.probesize_bytes`,
+`analyzer.bitrate_mode`, and `analyzer.sample_seconds`) are hot-reloaded for
+the next auto-prioritize run without a process restart. Scope settings
+(`enabled_only`, `top_n_per_channel`) are read from the settings store at the
+start of every run and therefore already apply on the next run without an
+analyzer rebuild. Successful changes to those probe-affecting settings also
+clear the cached `stream_metrics` rows automatically so stale metrics are not
+reused across materially different analyzer probe profiles.
+
 ### Auto-Prioritize Options
 
 | Option             | Default   | Description                                    |
@@ -623,8 +687,8 @@ Scheduler contention/freshness observability (Prometheus):
 - `job_scheduler_deferred_pending{job_name}` — `1` when a deferred catch-up run is pending.
 - `job_scheduler_deferred_backoff_seconds{job_name}` — current deferred retry backoff.
 - `job_scheduler_deferred_age_seconds{job_name}` — age of the pending deferred catch-up.
-- `job_scheduler_last_success_timestamp_seconds{job_name}` — last successful schedule-triggered run timestamp.
-- `job_scheduler_freshness_seconds{job_name}` — computed freshness age since the last successful schedule-triggered run.
+- `job_scheduler_last_success_timestamp_seconds{job_name}` — last successful schedule-triggered run timestamp. The scheduler now persists this value durably per job so freshness survives restarts without walking unbounded run history.
+- `job_scheduler_freshness_seconds{job_name}` — deprecated callback-sampled freshness snapshot; derive live freshness from `time() - job_scheduler_last_success_timestamp_seconds`.
 
 #### HTTP 429 Cooldown During Auto-Prioritize
 
@@ -659,8 +723,8 @@ should be staggered to avoid contention:
 - Because the global lock prevents overlap, a long-running auto-prioritize
   job will defer playlist sync into catch-up backoff windows. Keep playlist
   sync frequency aligned to observed run durations and monitor
-  `job_scheduler_freshness_seconds{job_name="playlist_sync"}` to confirm
-  freshness targets are met under load.
+  `clamp_min(time() - job_scheduler_last_success_timestamp_seconds{job_name="playlist_sync"}, 0)`
+  to confirm freshness targets are met under load.
 - Be aware of provider session caps — if your IPTV provider limits
   concurrent connections, ensure `TunerCount` reflects this limit so
   auto-prioritize workers do not exhaust all available sessions and

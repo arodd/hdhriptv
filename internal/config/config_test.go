@@ -113,8 +113,8 @@ func TestLoadDefaultStabilityProfile(t *testing.T) {
 	if cfg.ReconcileDynamicRulePaged {
 		t.Fatal("ReconcileDynamicRulePaged = true, want false")
 	}
-	if !cfg.StartupRandomAccessRecoveryOnly {
-		t.Fatal("StartupRandomAccessRecoveryOnly = false, want true")
+	if cfg.StartupRandomAccessRecoveryOnly {
+		t.Fatal("StartupRandomAccessRecoveryOnly = true, want false")
 	}
 	if cfg.MinProbeBytes != 940 {
 		t.Fatalf("MinProbeBytes = %d, want 940", cfg.MinProbeBytes)
@@ -127,6 +127,12 @@ func TestLoadDefaultStabilityProfile(t *testing.T) {
 	}
 	if cfg.StallDetect.String() != "4s" {
 		t.Fatalf("StallDetect = %s, want 4s", cfg.StallDetect)
+	}
+	if cfg.StallFailoverGrace.String() != "4s" {
+		t.Fatalf("StallFailoverGrace = %s, want 4s", cfg.StallFailoverGrace)
+	}
+	if cfg.StallTimingStrict {
+		t.Fatal("StallTimingStrict = true, want false")
 	}
 	if cfg.StallHardDeadline.String() != "32s" {
 		t.Fatalf("StallHardDeadline = %s, want 32s", cfg.StallHardDeadline)
@@ -141,17 +147,38 @@ func TestLoadDefaultStabilityProfile(t *testing.T) {
 			defaultPlaylistSyncSourceConcurrency,
 		)
 	}
+	if cfg.PlaylistMaxResponseBytes != 64<<20 {
+		t.Fatalf("PlaylistMaxResponseBytes = %d, want %d", cfg.PlaylistMaxResponseBytes, int64(64<<20))
+	}
+	if cfg.InitialPlaylistSyncAttemptTimeout != defaultInitialPlaylistSyncAttemptTimeout {
+		t.Fatalf("InitialPlaylistSyncAttemptTimeout = %s, want %s", cfg.InitialPlaylistSyncAttemptTimeout, defaultInitialPlaylistSyncAttemptTimeout)
+	}
+	if cfg.InitialPlaylistSyncAttemptTimeout < observedProductionPlaylistRefreshFloor {
+		t.Fatalf("InitialPlaylistSyncAttemptTimeout = %s, want observed-production floor %s", cfg.InitialPlaylistSyncAttemptTimeout, observedProductionPlaylistRefreshFloor)
+	}
+	if cfg.InitialPlaylistSyncRetryBudget != defaultInitialPlaylistSyncRetryBudget {
+		t.Fatalf("InitialPlaylistSyncRetryBudget = %s, want %s", cfg.InitialPlaylistSyncRetryBudget, defaultInitialPlaylistSyncRetryBudget)
+	}
 	if cfg.StallMaxFailovers != 3 {
 		t.Fatalf("StallMaxFailovers = %d, want 3", cfg.StallMaxFailovers)
 	}
 	if cfg.CycleFailureMinHealth.String() != "20s" {
 		t.Fatalf("CycleFailureMinHealth = %s, want 20s", cfg.CycleFailureMinHealth)
 	}
+	if cfg.SourceProfileFreshness != defaultSourceProfileFreshness {
+		t.Fatalf("SourceProfileFreshness = %s, want %s", cfg.SourceProfileFreshness, defaultSourceProfileFreshness)
+	}
 	if !cfg.RecoveryFillerEnabled {
 		t.Fatal("RecoveryFillerEnabled = false, want true")
 	}
 	if cfg.RecoveryFillerMode != "slate_av" {
 		t.Fatalf("RecoveryFillerMode = %q, want slate_av", cfg.RecoveryFillerMode)
+	}
+	if cfg.RecoveryFillerGraceMode != "null" {
+		t.Fatalf("RecoveryFillerGraceMode = %q, want null default", cfg.RecoveryFillerGraceMode)
+	}
+	if cfg.QualityFloorMinFPS != 0 {
+		t.Fatalf("QualityFloorMinFPS = %v, want 0 default", cfg.QualityFloorMinFPS)
 	}
 	if cfg.RecoveryFillerInterval.String() != "200ms" {
 		t.Fatalf("RecoveryFillerInterval = %s, want 200ms", cfg.RecoveryFillerInterval)
@@ -225,6 +252,9 @@ func TestLoadDefaultStabilityProfile(t *testing.T) {
 	if cfg.HTTPRequestLogEnabled {
 		t.Fatal("HTTPRequestLogEnabled = true, want false")
 	}
+	if cfg.AllowOpenAdmin {
+		t.Fatal("AllowOpenAdmin = true, want false")
+	}
 
 	wd, err := os.Getwd()
 	if err != nil {
@@ -239,6 +269,10 @@ func TestConfigRedactedIncludesUPnPContentDirectoryUpdateIDCacheTTL(t *testing.T
 	cfg := Config{
 		UPnPContentDirectoryUpdateIDCacheTTL: 1500 * time.Millisecond,
 		TraditionalGuideStart:                275,
+		PlaylistMaxResponseBytes:             32 << 20,
+		InitialPlaylistSyncAttemptTimeout:    4 * time.Minute,
+		InitialPlaylistSyncRetryBudget:       7 * time.Minute,
+		SourceProfileFreshness:               6 * time.Hour,
 	}
 
 	redacted := cfg.Redacted()
@@ -251,6 +285,12 @@ func TestConfigRedactedIncludesUPnPContentDirectoryUpdateIDCacheTTL(t *testing.T
 	}
 	if redacted.TraditionalGuideStart != 275 {
 		t.Fatalf("Redacted().TraditionalGuideStart = %d, want 275", redacted.TraditionalGuideStart)
+	}
+	if redacted.PlaylistMaxResponseBytes != 32<<20 ||
+		redacted.InitialPlaylistSyncAttemptTimeout != "4m0s" ||
+		redacted.InitialPlaylistSyncRetryBudget != "7m0s" ||
+		redacted.SourceProfileFreshness != "6h0m0s" {
+		t.Fatalf("Redacted() ingest/profile limits = response:%d attempt:%q budget:%q profile:%q", redacted.PlaylistMaxResponseBytes, redacted.InitialPlaylistSyncAttemptTimeout, redacted.InitialPlaylistSyncRetryBudget, redacted.SourceProfileFreshness)
 	}
 }
 
@@ -430,6 +470,83 @@ func TestLoadRejectsPlaylistSyncSourceConcurrencyBounds(t *testing.T) {
 	}
 	if _, err := Load([]string{"--playlist-sync-source-concurrency=99"}); err == nil {
 		t.Fatal("expected error for playlist-sync-source-concurrency above maximum")
+	}
+}
+
+func TestLoadAcceptsPlaylistIngestAndInitialSyncLimits(t *testing.T) {
+	clearConfigEnv(t)
+
+	cfg, err := Load([]string{
+		"--playlist-max-response-bytes=33554432",
+		"--initial-playlist-sync-attempt-timeout=4m",
+		"--initial-playlist-sync-retry-budget=7m",
+		"--source-profile-freshness=6h",
+	})
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.PlaylistMaxResponseBytes != 32<<20 {
+		t.Fatalf("PlaylistMaxResponseBytes = %d, want %d", cfg.PlaylistMaxResponseBytes, int64(32<<20))
+	}
+	if cfg.InitialPlaylistSyncAttemptTimeout != 4*time.Minute {
+		t.Fatalf("InitialPlaylistSyncAttemptTimeout = %s, want 4m", cfg.InitialPlaylistSyncAttemptTimeout)
+	}
+	if cfg.InitialPlaylistSyncRetryBudget != 7*time.Minute {
+		t.Fatalf("InitialPlaylistSyncRetryBudget = %s, want 7m", cfg.InitialPlaylistSyncRetryBudget)
+	}
+	if cfg.SourceProfileFreshness != 6*time.Hour {
+		t.Fatalf("SourceProfileFreshness = %s, want 6h", cfg.SourceProfileFreshness)
+	}
+}
+
+func TestLoadPlaylistIngestAndInitialSyncLimitsFromEnvironment(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("PLAYLIST_MAX_RESPONSE_BYTES", "16777216")
+	t.Setenv("INITIAL_PLAYLIST_SYNC_ATTEMPT_TIMEOUT", "4m")
+	t.Setenv("INITIAL_PLAYLIST_SYNC_RETRY_BUDGET", "8m")
+	t.Setenv("SOURCE_PROFILE_FRESHNESS", "12h")
+
+	cfg, err := Load(nil)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.PlaylistMaxResponseBytes != 16<<20 ||
+		cfg.InitialPlaylistSyncAttemptTimeout != 4*time.Minute ||
+		cfg.InitialPlaylistSyncRetryBudget != 8*time.Minute ||
+		cfg.SourceProfileFreshness != 12*time.Hour {
+		t.Fatalf("environment limits = response:%d attempt:%s budget:%s profile:%s", cfg.PlaylistMaxResponseBytes, cfg.InitialPlaylistSyncAttemptTimeout, cfg.InitialPlaylistSyncRetryBudget, cfg.SourceProfileFreshness)
+	}
+
+	cfg, err = Load([]string{
+		"--playlist-max-response-bytes=8388608",
+		"--initial-playlist-sync-attempt-timeout=3m30s",
+		"--initial-playlist-sync-retry-budget=9m",
+		"--source-profile-freshness=3h",
+	})
+	if err != nil {
+		t.Fatalf("Load(flag override) error = %v", err)
+	}
+	if cfg.PlaylistMaxResponseBytes != 8<<20 ||
+		cfg.InitialPlaylistSyncAttemptTimeout != 3*time.Minute+30*time.Second ||
+		cfg.InitialPlaylistSyncRetryBudget != 9*time.Minute ||
+		cfg.SourceProfileFreshness != 3*time.Hour {
+		t.Fatalf("flag override limits = response:%d attempt:%s budget:%s profile:%s", cfg.PlaylistMaxResponseBytes, cfg.InitialPlaylistSyncAttemptTimeout, cfg.InitialPlaylistSyncRetryBudget, cfg.SourceProfileFreshness)
+	}
+}
+
+func TestLoadRejectsInvalidPlaylistIngestAndInitialSyncLimits(t *testing.T) {
+	clearConfigEnv(t)
+
+	for _, args := range [][]string{
+		{"--playlist-max-response-bytes=0"},
+		{"--playlist-max-response-bytes=9223372036854775807"},
+		{"--initial-playlist-sync-attempt-timeout=0s"},
+		{"--initial-playlist-sync-attempt-timeout=5m", "--initial-playlist-sync-retry-budget=5m"},
+		{"--source-profile-freshness=0s"},
+	} {
+		if _, err := Load(args); err == nil {
+			t.Fatalf("Load(%v) error = nil, want validation failure", args)
+		}
 	}
 }
 
@@ -857,6 +974,103 @@ func TestLoadRejectsInvalidRateLimitTrustedProxies(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error for invalid rate-limit-trusted-proxies")
+	}
+}
+
+func TestLoadAllowOpenAdminFromFlagAndEnv(t *testing.T) {
+	clearConfigEnv(t)
+	t.Setenv("ALLOW_OPEN_ADMIN", "true")
+
+	cfg, err := Load([]string{
+		"--device-id=1234ABCD",
+		"--device-auth=test-token",
+	})
+	if err != nil {
+		t.Fatalf("Load() env error = %v", err)
+	}
+	if !cfg.AllowOpenAdmin {
+		t.Fatal("AllowOpenAdmin = false, want true from env")
+	}
+
+	cfg, err = Load([]string{
+		"--device-id=1234ABCD",
+		"--device-auth=test-token",
+		"--allow-open-admin=false",
+	})
+	if err != nil {
+		t.Fatalf("Load() flag override error = %v", err)
+	}
+	if cfg.AllowOpenAdmin {
+		t.Fatal("AllowOpenAdmin = true, want false from explicit flag override")
+	}
+}
+
+func TestAdminSurfaceExposedNonLoopback(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		cfg     Config
+		want    bool
+		wantErr bool
+	}{
+		{
+			name: "wildcard primary",
+			cfg: Config{
+				HTTPAddr: ":5004",
+			},
+			want: true,
+		},
+		{
+			name: "loopback primary",
+			cfg: Config{
+				HTTPAddr: "127.0.0.1:5004",
+			},
+			want: false,
+		},
+		{
+			name: "loopback primary wildcard legacy",
+			cfg: Config{
+				HTTPAddr:       "127.0.0.1:5004",
+				LegacyHTTPAddr: ":80",
+			},
+			want: true,
+		},
+		{
+			name: "localhost primary",
+			cfg: Config{
+				HTTPAddr: "localhost:5004",
+			},
+			want: false,
+		},
+		{
+			name: "invalid address",
+			cfg: Config{
+				HTTPAddr: "invalid",
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := tc.cfg.AdminSurfaceExposedNonLoopback()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("AdminSurfaceExposedNonLoopback() error = nil, want non-nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("AdminSurfaceExposedNonLoopback() error = %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("AdminSurfaceExposedNonLoopback() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -1448,12 +1662,15 @@ func TestLoadSharedSessionSettings(t *testing.T) {
 		"--buffer-publish-flush-interval=150ms",
 		"--buffer-ts-align-188=true",
 		"--stall-detect=2s",
+		"--stall-failover-grace=3s",
 		"--stall-hard-deadline=7s",
+		"--stall-timing-strict=false",
 		"--stall-policy=restart_same",
 		"--stall-max-failovers-per-stall=1",
 		"--cycle-failure-min-health=3s",
 		"--recovery-filler-enabled=true",
 		"--recovery-filler-mode=slate_av",
+		"--recovery-filler-grace-mode=psi",
 		"--recovery-filler-interval=350ms",
 		"--recovery-filler-text=Recovering now",
 		"--recovery-filler-enable-audio=false",
@@ -1499,6 +1716,9 @@ func TestLoadSharedSessionSettings(t *testing.T) {
 	if cfg.StallPolicy != "restart_same" {
 		t.Fatalf("StallPolicy = %q, want restart_same", cfg.StallPolicy)
 	}
+	if cfg.StallFailoverGrace.String() != "3s" {
+		t.Fatalf("StallFailoverGrace = %s, want 3s", cfg.StallFailoverGrace)
+	}
 	if cfg.CycleFailureMinHealth.String() != "3s" {
 		t.Fatalf("CycleFailureMinHealth = %s, want 3s", cfg.CycleFailureMinHealth)
 	}
@@ -1507,6 +1727,9 @@ func TestLoadSharedSessionSettings(t *testing.T) {
 	}
 	if cfg.RecoveryFillerMode != "slate_av" {
 		t.Fatalf("RecoveryFillerMode = %q, want slate_av", cfg.RecoveryFillerMode)
+	}
+	if cfg.RecoveryFillerGraceMode != "psi" {
+		t.Fatalf("RecoveryFillerGraceMode = %q, want psi", cfg.RecoveryFillerGraceMode)
 	}
 	if cfg.RecoveryFillerInterval.String() != "350ms" {
 		t.Fatalf("RecoveryFillerInterval = %s, want 350ms", cfg.RecoveryFillerInterval)
@@ -1695,6 +1918,62 @@ func TestLoadRecoveryFillerEnvDefaultsAndOverrides(t *testing.T) {
 	}
 }
 
+func TestFFmpegReconnectRecoveryBudgetMirrorsGeneratedArgumentRounding(t *testing.T) {
+	cfg := Config{
+		StreamMode:                "ffmpeg-copy",
+		FFmpegRWTimeout:           3 * time.Second,
+		FFmpegReconnectEnabled:    true,
+		FFmpegReconnectDelayMax:   1500 * time.Millisecond,
+		FFmpegReconnectMaxRetries: 2,
+	}
+	got, bounded := cfg.FFmpegReconnectRecoveryBudget(500 * time.Millisecond)
+	if !bounded {
+		t.Fatal("bounded = false, want true")
+	}
+	if want := 7500 * time.Millisecond; got != want {
+		t.Fatalf("budget = %s, want %s", got, want)
+	}
+
+	cfg.FFmpegReconnectMaxRetries = -1
+	if _, bounded := cfg.FFmpegReconnectRecoveryBudget(500 * time.Millisecond); bounded {
+		t.Fatal("bounded = true for unlimited reconnect retries, want false")
+	}
+}
+
+func TestLoadStallFailoverGraceValidationAndStrictTiming(t *testing.T) {
+	clearConfigEnv(t)
+	base := []string{"--device-id=1234ABCD", "--device-auth=test-token"}
+
+	if _, err := Load(append(append([]string{}, base...), "--stall-failover-grace=-1s")); err == nil ||
+		!strings.Contains(err.Error(), "stall-failover-grace") {
+		t.Fatalf("negative grace error = %v, want stall-failover-grace validation", err)
+	}
+
+	cfg, err := Load(append(append([]string{}, base...),
+		"--stall-failover-grace=0",
+		"--stall-timing-strict=false",
+	))
+	if err != nil {
+		t.Fatalf("zero-grace rollback Load() error = %v", err)
+	}
+	if cfg.StallFailoverGrace != 0 {
+		t.Fatalf("StallFailoverGrace = %s, want zero rollback", cfg.StallFailoverGrace)
+	}
+
+	_, err = Load(append(append([]string{}, base...),
+		"--stall-detect=4s",
+		"--stall-failover-grace=1s",
+		"--ffmpeg-rw-timeout=3s",
+		"--ffmpeg-reconnect-enabled=true",
+		"--ffmpeg-reconnect-delay-max=3s",
+		"--ffmpeg-reconnect-max-retries=1",
+		"--stall-timing-strict=true",
+	))
+	if err == nil || !strings.Contains(err.Error(), "ffmpeg rw-timeout/reconnect budget") {
+		t.Fatalf("strict unsafe timing error = %v, want reconnect-budget validation", err)
+	}
+}
+
 func TestLoadRejectsInvalidSharedSessionSettings(t *testing.T) {
 	clearConfigEnv(t)
 
@@ -1723,6 +2002,15 @@ func TestLoadRejectsInvalidSharedSessionSettings(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error for invalid recovery-filler-mode")
+	}
+
+	_, err = Load([]string{
+		"--device-id=1234ABCD",
+		"--device-auth=test-token",
+		"--recovery-filler-grace-mode=not-valid",
+	})
+	if err == nil {
+		t.Fatal("expected error for invalid recovery-filler-grace-mode")
 	}
 
 	_, err = Load([]string{
@@ -2109,6 +2397,7 @@ func clearConfigEnv(t *testing.T) {
 
 	keys := []string{
 		"PLAYLIST_URL",
+		"PLAYLIST_MAX_RESPONSE_BYTES",
 		"PLAYLIST_SOURCES",
 		"PLAYLIST_SOURCES_STARTUP_AUTHORITATIVE",
 		"DB_PATH",
@@ -2125,6 +2414,9 @@ func clearConfigEnv(t *testing.T) {
 		"DEVICE_ID",
 		"DEVICE_AUTH",
 		"REFRESH_SCHEDULE",
+		"PLAYLIST_SYNC_SOURCE_CONCURRENCY",
+		"INITIAL_PLAYLIST_SYNC_ATTEMPT_TIMEOUT",
+		"INITIAL_PLAYLIST_SYNC_RETRY_BUDGET",
 		"RECONCILE_DYNAMIC_RULE_PAGED",
 		"REFRESH_INTERVAL",
 		"FFMPEG_PATH",
@@ -2154,13 +2446,20 @@ func clearConfigEnv(t *testing.T) {
 		"BUFFER_PUBLISH_FLUSH_INTERVAL",
 		"BUFFER_TS_ALIGN_188",
 		"STALL_DETECT",
+		"STALL_FAILOVER_GRACE",
 		"STALL_HARD_DEADLINE",
+		"STALL_TIMING_STRICT",
 		"STALL_POLICY",
 		"STALL_MAX_FAILOVERS_PER_STALL",
 		"CYCLE_FAILURE_MIN_HEALTH",
+		"SOURCE_PROFILE_FRESHNESS",
 		"RECOVERY_FILLER_ENABLED",
 		"RECOVERY_FILLER_MODE",
+		"RECOVERY_FILLER_GRACE_MODE",
 		"RECOVERY_FILLER_INTERVAL",
+		"QUALITY_FLOOR_MIN_BITRATE_BPS",
+		"QUALITY_FLOOR_MIN_RESOLUTION",
+		"QUALITY_FLOOR_MIN_FPS",
 		"RECOVERY_FILLER_TEXT",
 		"RECOVERY_FILLER_ENABLE_AUDIO",
 		"SUBSCRIBER_JOIN_LAG_BYTES",
@@ -2179,6 +2478,7 @@ func clearConfigEnv(t *testing.T) {
 		"PROBE_INTERVAL",
 		"PROBE_TIMEOUT",
 		"ADMIN_AUTH",
+		"ALLOW_OPEN_ADMIN",
 		"ADMIN_JSON_BODY_LIMIT_BYTES",
 		"DVR_LINEUP_RELOAD_TIMEOUT",
 		"REQUEST_TIMEOUT",

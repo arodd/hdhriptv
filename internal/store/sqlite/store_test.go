@@ -3,7 +3,6 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -165,7 +164,152 @@ func TestUpsertPlaylistItemsSkipsAlreadyInactiveStaleRows(t *testing.T) {
 	}
 }
 
-func TestUpsertPlaylistItemsStreamRollbackOnStreamError(t *testing.T) {
+func TestUpsertPlaylistItemsSkipsUnchangedActiveRows(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	stableItem := playlist.Item{
+		ItemKey:    "src:stable:1",
+		ChannelKey: "tvg:stable",
+		Name:       "Stable",
+		Group:      "News",
+		StreamURL:  "http://example.com/stable.ts",
+		TVGID:      "stable",
+		TVGLogo:    "http://example.com/stable.png",
+		Attrs:      map[string]string{"group-title": "News", "tvg-name": "Stable"},
+	}
+	staleItem := playlist.Item{
+		ItemKey:    "src:stale:1",
+		ChannelKey: "tvg:stale",
+		Name:       "Stale",
+		Group:      "News",
+		StreamURL:  "http://example.com/stale.ts",
+		TVGID:      "stale",
+		Attrs:      map[string]string{"group-title": "News"},
+	}
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{stableItem, staleItem}); err != nil {
+		t.Fatalf("UpsertPlaylistItems(initial) error = %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		CREATE TABLE playlist_item_update_counter (
+			rewrite_count INTEGER NOT NULL
+		);
+		INSERT INTO playlist_item_update_counter(rewrite_count) VALUES (0);
+		CREATE TRIGGER playlist_item_update_counter_after_update
+		AFTER UPDATE ON playlist_items
+		WHEN OLD.item_key = 'src:stable:1'
+		BEGIN
+			UPDATE playlist_item_update_counter
+			SET rewrite_count = rewrite_count + 1;
+		END;
+	`); err != nil {
+		t.Fatalf("install active rewrite counter: %v", err)
+	}
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{stableItem}); err != nil {
+		t.Fatalf("UpsertPlaylistItems(stable refresh) error = %v", err)
+	}
+
+	var rewriteCount int
+	if err := store.db.QueryRowContext(ctx, `SELECT rewrite_count FROM playlist_item_update_counter`).Scan(&rewriteCount); err != nil {
+		t.Fatalf("query active rewrite count: %v", err)
+	}
+	if rewriteCount != 0 {
+		t.Fatalf("unchanged active row rewrite count = %d, want 0", rewriteCount)
+	}
+
+	var stableActive int
+	if err := store.db.QueryRowContext(ctx, `SELECT active FROM playlist_items WHERE item_key = ?`, stableItem.ItemKey).Scan(&stableActive); err != nil {
+		t.Fatalf("query stable item active flag: %v", err)
+	}
+	if stableActive != 1 {
+		t.Fatalf("stable item active = %d, want 1", stableActive)
+	}
+
+	var staleActive int
+	if err := store.db.QueryRowContext(ctx, `SELECT active FROM playlist_items WHERE item_key = ?`, staleItem.ItemKey).Scan(&staleActive); err != nil {
+		t.Fatalf("query stale item active flag: %v", err)
+	}
+	if staleActive != 0 {
+		t.Fatalf("stale item active = %d, want 0", staleActive)
+	}
+}
+
+func TestUpsertPlaylistItemsTreatsLegacyNullAndEmptyOptionalFieldsAsUnchanged(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	item := playlist.Item{
+		ItemKey:   "src:legacy-null:1",
+		Name:      "Legacy Null",
+		Group:     "News",
+		StreamURL: "http://example.com/legacy-null.ts",
+	}
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{item}); err != nil {
+		t.Fatalf("UpsertPlaylistItems(initial) error = %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		UPDATE playlist_items
+		SET channel_key = NULL, tvg_id = NULL, tvg_logo = NULL
+		WHERE item_key = ?;
+		CREATE TABLE playlist_item_null_update_counter (
+			rewrite_count INTEGER NOT NULL
+		);
+		INSERT INTO playlist_item_null_update_counter(rewrite_count) VALUES (0);
+		CREATE TRIGGER playlist_item_null_update_counter_after_update
+		AFTER UPDATE ON playlist_items
+		WHEN OLD.item_key = 'src:legacy-null:1'
+		BEGIN
+			UPDATE playlist_item_null_update_counter
+			SET rewrite_count = rewrite_count + 1;
+		END;
+	`, item.ItemKey); err != nil {
+		t.Fatalf("install legacy NULL row and rewrite counter: %v", err)
+	}
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{item}); err != nil {
+		t.Fatalf("UpsertPlaylistItems(NULL-to-empty refresh) error = %v", err)
+	}
+	var rewriteCount int
+	if err := store.db.QueryRowContext(
+		ctx,
+		`SELECT rewrite_count FROM playlist_item_null_update_counter`,
+	).Scan(&rewriteCount); err != nil {
+		t.Fatalf("query legacy NULL rewrite count: %v", err)
+	}
+	if rewriteCount != 0 {
+		t.Fatalf("legacy NULL-to-empty rewrite count = %d, want 0", rewriteCount)
+	}
+
+	var channelKey, tvgID, tvgLogo sql.NullString
+	if err := store.db.QueryRowContext(
+		ctx,
+		`SELECT channel_key, tvg_id, tvg_logo FROM playlist_items WHERE item_key = ?`,
+		item.ItemKey,
+	).Scan(&channelKey, &tvgID, &tvgLogo); err != nil {
+		t.Fatalf("query legacy NULL fields: %v", err)
+	}
+	if channelKey.Valid || tvgID.Valid || tvgLogo.Valid {
+		t.Fatalf(
+			"legacy optional fields rewritten = channel_key:%#v tvg_id:%#v tvg_logo:%#v, want NULLs preserved",
+			channelKey,
+			tvgID,
+			tvgLogo,
+		)
+	}
+}
+
+func TestUpsertPlaylistItemsRollsBackOnItemError(t *testing.T) {
 	ctx := context.Background()
 
 	store, err := Open(":memory:")
@@ -194,21 +338,35 @@ func TestUpsertPlaylistItemsStreamRollbackOnStreamError(t *testing.T) {
 		t.Fatalf("UpsertPlaylistItems(seed) error = %v", err)
 	}
 
-	streamErr := errors.New("stream interrupted")
-	_, err = store.UpsertPlaylistItemsStream(ctx, func(yield func(playlist.Item) error) error {
-		if err := yield(playlist.Item{
+	if _, err := store.db.ExecContext(ctx, `
+		CREATE TRIGGER fail_second_playlist_item_update
+		BEFORE UPDATE ON playlist_items
+		WHEN NEW.item_key = 'src:rollback:2'
+		BEGIN
+			SELECT RAISE(ABORT, 'synthetic second item failure');
+		END;
+	`); err != nil {
+		t.Fatalf("install rollback trigger: %v", err)
+	}
+
+	err = store.UpsertPlaylistItems(ctx, []playlist.Item{
+		{
 			ItemKey:    "src:rollback:1",
 			ChannelKey: "name:rollback-one",
 			Name:       "Rollback One Updated",
 			Group:      "Rollback",
 			StreamURL:  "http://example.com/rollback/one-hd.ts",
-		}); err != nil {
-			return err
-		}
-		return streamErr
+		},
+		{
+			ItemKey:    "src:rollback:2",
+			ChannelKey: "name:rollback-two",
+			Name:       "Rollback Two Updated",
+			Group:      "Rollback",
+			StreamURL:  "http://example.com/rollback/two-hd.ts",
+		},
 	})
-	if !errors.Is(err, streamErr) {
-		t.Fatalf("UpsertPlaylistItemsStream() error = %v, want %v", err, streamErr)
+	if err == nil || !strings.Contains(err.Error(), "synthetic second item failure") {
+		t.Fatalf("UpsertPlaylistItems() error = %v, want synthetic trigger failure", err)
 	}
 
 	var (
@@ -242,7 +400,7 @@ func TestUpsertPlaylistItemsStreamRollbackOnStreamError(t *testing.T) {
 	}
 }
 
-func TestUpsertPlaylistItemsStreamLifecycleParity(t *testing.T) {
+func TestUpsertPlaylistItemsSeenBatchLifecycleAcrossBoundaries(t *testing.T) {
 	ctx := context.Background()
 
 	store, err := Open(":memory:")
@@ -258,11 +416,11 @@ func TestUpsertPlaylistItemsStreamLifecycleParity(t *testing.T) {
 	allItems := generateCatalogBenchmarkItems(itemCount)
 	seenItems := append([]playlist.Item(nil), allItems[:seenCount]...)
 
-	if _, err := store.UpsertPlaylistItemsStream(ctx, streamFromItems(allItems)); err != nil {
-		t.Fatalf("UpsertPlaylistItemsStream(allItems) error = %v", err)
+	if err := store.UpsertPlaylistItems(ctx, allItems); err != nil {
+		t.Fatalf("UpsertPlaylistItems(allItems) error = %v", err)
 	}
-	if _, err := store.UpsertPlaylistItemsStream(ctx, streamFromItems(seenItems)); err != nil {
-		t.Fatalf("UpsertPlaylistItemsStream(seenItems first refresh) error = %v", err)
+	if err := store.UpsertPlaylistItems(ctx, seenItems); err != nil {
+		t.Fatalf("UpsertPlaylistItems(seenItems second refresh) error = %v", err)
 	}
 
 	var activeCount int
@@ -279,17 +437,6 @@ func TestUpsertPlaylistItemsStreamLifecycleParity(t *testing.T) {
 	}
 	if inactiveCount != itemCount-seenCount {
 		t.Fatalf("inactive rows = %d, want %d", inactiveCount, itemCount-seenCount)
-	}
-}
-
-func streamFromItems(items []playlist.Item) playlist.ItemStream {
-	return func(yield func(playlist.Item) error) error {
-		for _, item := range items {
-			if err := yield(item); err != nil {
-				return err
-			}
-		}
-		return nil
 	}
 }
 
@@ -2152,6 +2299,79 @@ func TestOpenEnsuresCompositeReconcileLookupIndex(t *testing.T) {
 	}
 }
 
+func TestOpenDoesNotRewriteNormalizedPlaylistItems(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "normalized-playlist-items.db")
+
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(file db) error = %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO playlist_items (
+			item_key,
+			playlist_source_id,
+			channel_key,
+			name,
+			group_name,
+			stream_url,
+			tvg_id,
+			tvg_name,
+			tvg_logo,
+			attrs_json,
+			first_seen_at,
+			last_seen_at,
+			active,
+			updated_at
+		)
+		VALUES (
+			'src:news:item',
+			1,
+			'tvg:news',
+			'News',
+			'News',
+			'http://example.com/news.ts',
+			'news',
+			'',
+			'',
+			'{}',
+			100,
+			100,
+			1,
+			100
+		);
+		CREATE TABLE playlist_item_rewrite_counter (
+			rewrite_count INTEGER NOT NULL
+		);
+		INSERT INTO playlist_item_rewrite_counter(rewrite_count) VALUES (0);
+		CREATE TRIGGER playlist_item_rewrite_counter_after_update
+		AFTER UPDATE ON playlist_items
+		BEGIN
+			UPDATE playlist_item_rewrite_counter
+			SET rewrite_count = rewrite_count + 1;
+		END;
+	`); err != nil {
+		t.Fatalf("seed normalized playlist item: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close seeded store: %v", err)
+	}
+
+	store, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen file db error = %v", err)
+	}
+	defer store.Close()
+
+	var rewriteCount int
+	if err := store.db.QueryRowContext(ctx, `SELECT rewrite_count FROM playlist_item_rewrite_counter`).Scan(&rewriteCount); err != nil {
+		t.Fatalf("query rewrite count: %v", err)
+	}
+	if rewriteCount != 0 {
+		t.Fatalf("playlist item startup rewrites = %d, want 0", rewriteCount)
+	}
+}
+
 func TestOpenEnsuresCatalogOrderedPaginationIndex(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "catalog-ordered-pagination-index.db")
@@ -2621,7 +2841,7 @@ func TestListActiveItemKeysByCatalogFilterQueryPlanAvoidsTempBTreeBroadAndGroupe
 		t.Fatalf("UpsertPlaylistItems() error = %v", err)
 	}
 
-	broadPlan, err := explainActiveItemKeysByCatalogFilterPlan(ctx, store.db, nil, "")
+	broadPlan, err := explainActiveItemKeysByCatalogFilterPlan(ctx, store.db, nil, nil, "")
 	if err != nil {
 		t.Fatalf("explainActiveItemKeysByCatalogFilterPlan(broad) error = %v", err)
 	}
@@ -2636,7 +2856,7 @@ func TestListActiveItemKeysByCatalogFilterQueryPlanAvoidsTempBTreeBroadAndGroupe
 		t.Fatalf("broad query plan unexpectedly includes temp order-by sort: %q", strings.Join(broadPlan, " | "))
 	}
 
-	groupedPlan, err := explainActiveItemKeysByCatalogFilterPlan(ctx, store.db, []string{"Group 005"}, "channel")
+	groupedPlan, err := explainActiveItemKeysByCatalogFilterPlan(ctx, store.db, nil, []string{"Group 005"}, "channel")
 	if err != nil {
 		t.Fatalf("explainActiveItemKeysByCatalogFilterPlan(grouped) error = %v", err)
 	}
@@ -2654,6 +2874,7 @@ func TestListActiveItemKeysByCatalogFilterQueryPlanAvoidsTempBTreeBroadAndGroupe
 	orGroupedPlan, err := explainActiveItemKeysByCatalogFilterPlan(
 		ctx,
 		store.db,
+		nil,
 		[]string{"Group 005"},
 		"channel 00005 | channel 00045 | channel 00085 | channel 00125 | channel 00165 | channel 00205",
 	)
@@ -2669,6 +2890,64 @@ func TestListActiveItemKeysByCatalogFilterQueryPlanAvoidsTempBTreeBroadAndGroupe
 	}
 	if planContains(orGroupedPlan, "use temp b-tree for order by") {
 		t.Fatalf("OR grouped query plan unexpectedly includes temp order-by sort: %q", strings.Join(orGroupedPlan, " | "))
+	}
+}
+
+func TestListActiveItemKeysByCatalogFilterSourceFilteredGroupedPlanUsesSourceSelectiveOrderedIndex(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	secondary, err := store.CreatePlaylistSource(ctx, playlist.PlaylistSourceCreate{
+		Name:        "Catalog Filter Secondary",
+		PlaylistURL: "http://example.com/catalog-filter-secondary.m3u?token=seed",
+		TunerCount:  2,
+	})
+	if err != nil {
+		t.Fatalf("CreatePlaylistSource(secondary) error = %v", err)
+	}
+
+	if err := store.UpsertPlaylistItemsForSource(ctx, primaryPlaylistSourceID, generateCatalogBenchmarkItems(4000)); err != nil {
+		t.Fatalf("UpsertPlaylistItemsForSource(primary) error = %v", err)
+	}
+
+	secondaryItems := make([]playlist.Item, 0, 200)
+	for i := 0; i < 200; i++ {
+		secondaryItems = append(secondaryItems, playlist.Item{
+			ItemKey:    fmt.Sprintf("src:catalog-filter:secondary:%04d", i),
+			ChannelKey: fmt.Sprintf("name:catalog-filter-secondary-%04d", i),
+			Name:       fmt.Sprintf("Catalog Filter Secondary %04d", i),
+			Group:      "Plan Group 05",
+			StreamURL:  fmt.Sprintf("http://example.com/catalog-filter/%04d.ts?token=%d", i, i),
+		})
+	}
+	if err := store.UpsertPlaylistItemsForSource(ctx, secondary.SourceID, secondaryItems); err != nil {
+		t.Fatalf("UpsertPlaylistItemsForSource(secondary) error = %v", err)
+	}
+
+	planDetails, err := explainActiveItemKeysByCatalogFilterPlan(
+		ctx,
+		store.db,
+		[]int64{secondary.SourceID},
+		[]string{"Plan Group 05"},
+		"catalog filter secondary",
+	)
+	if err != nil {
+		t.Fatalf("explainActiveItemKeysByCatalogFilterPlan(source filtered grouped) error = %v", err)
+	}
+	if len(planDetails) == 0 {
+		t.Fatal("expected source-filtered grouped query-plan rows")
+	}
+	t.Logf("catalog filter source-filtered grouped query plan: %s", strings.Join(planDetails, " | "))
+	if !planContains(planDetails, "idx_playlist_active_source_group_name_name_item") {
+		t.Fatalf("source-filtered grouped plan missing source/group ordered index: %q", strings.Join(planDetails, " | "))
+	}
+	if planContains(planDetails, "use temp b-tree for order by") {
+		t.Fatalf("source-filtered grouped plan unexpectedly includes temp order-by sort: %q", strings.Join(planDetails, " | "))
 	}
 }
 
@@ -2922,8 +3201,8 @@ func explainCatalogListQueryPlan(ctx context.Context, db *sql.DB, q playlist.Que
 	return details, nil
 }
 
-func explainActiveItemKeysByCatalogFilterPlan(ctx context.Context, db *sql.DB, groupNames []string, searchQuery string) ([]string, error) {
-	spec, err := buildCatalogFilterQuerySpec(groupNames, searchQuery, false)
+func explainActiveItemKeysByCatalogFilterPlan(ctx context.Context, db *sql.DB, sourceIDs []int64, groupNames []string, searchQuery string) ([]string, error) {
+	spec, err := buildCatalogFilterQuerySpecWithSourceIDs(sourceIDs, groupNames, searchQuery, false)
 	if err != nil {
 		return nil, err
 	}

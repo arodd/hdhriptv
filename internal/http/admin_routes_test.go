@@ -72,7 +72,10 @@ func TestAdminRoutesUIChannelsIncludesDVRMappingToggle(t *testing.T) {
 		`source_ids: sourceIDs`,
 		`id="dynamic-source-toggle"`,
 		`id="dynamic-source-dropdown"`,
-		`loadPagedCollection("/api/dynamic-channels", "queries")`,
+		`id="dynamic-sync-state"`,
+		`payload.sync_status`,
+		`formatAsyncStatusSummary(state.dynamicBlockSyncStatus, "dynamic block sync")`,
+		`lineup_reload_status`,
 		`formatChannelDynamicRuleStatus(ch)`,
 		`formatChannelSourceSummary(ch)`,
 		`dynamic query enabled`,
@@ -239,6 +242,9 @@ func TestAdminRoutesUIDynamicChannelDetailIncludesQueryID(t *testing.T) {
 		`loadCatalogGroups`,
 		`group_names: groupNames`,
 		`/api/dynamic-channels/${queryID}`,
+		`id="query-sync-status"`,
+		`id="lineup-reload-status"`,
+		`lineup_reload_status`,
 	} {
 		if !strings.Contains(body, marker) {
 			t.Fatalf("GET /ui/dynamic-channels/{queryID} missing marker %q", marker)
@@ -282,6 +288,7 @@ func TestAdminRoutesUICatalogIncludesRapidSourceAddToolbar(t *testing.T) {
 		`Create Dynamic Channel From Filters`,
 		`Rapid source-add mode`,
 		`params.append("group", groupName)`,
+		`source_ids: normalizeSourceIDs(state.sourceIds),`,
 		`dynamic_rule: dynamicRule`,
 		`id="group-options"`,
 	} {
@@ -336,9 +343,51 @@ func TestAdminRoutesUIChannelDetailIncludesDynamicGroupChips(t *testing.T) {
 		`loadCatalogGroups`,
 		`group_names: groupNames`,
 		`dynamic_rule: dynamicRule`,
+		`id="dynamic-sync-status"`,
+		`formatAsyncStatusSummary(state.channel?.dynamic_sync, "dynamic sync")`,
 	} {
 		if !strings.Contains(body, marker) {
 			t.Fatalf("GET /ui/channels/{channelID} missing marker %q", marker)
+		}
+	}
+}
+
+func TestAdminRoutesUIDVRIncludesReverseSyncSummaryPanel(t *testing.T) {
+	store, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	channelsSvc := channels.NewService(store)
+	handler, err := NewAdminHandler(store, channelsSvc)
+	if err != nil {
+		t.Fatalf("NewAdminHandler() error = %v", err)
+	}
+	handler.SetDVRService(&fakeDVRService{})
+
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux, "")
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/ui/dvr", nil)
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /ui/dvr status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	body := rec.Body.String()
+	for _, marker := range []string{
+		`id="reverse-summary-empty"`,
+		`id="reverse-summary-kv"`,
+		`id="reverse-warnings"`,
+		`state.lastReverseSync = payload.last_reverse_sync || null;`,
+		`renderReverseSyncSummary(result);`,
+		`Array.isArray(updated.cached_lineups)`,
+		`Array.isArray(result.providers) && result.providers.length`,
+	} {
+		if !strings.Contains(body, marker) {
+			t.Fatalf("GET /ui/dvr missing marker %q", marker)
 		}
 	}
 }
@@ -391,9 +440,12 @@ func TestAdminRoutesUIReorderScriptsDoNotDependOnReorderListPayloads(t *testing.
 	if strings.Contains(dynamicBody, "payload.channels") {
 		t.Fatal("ui/dynamic-channels script still depends on reorder response list payload")
 	}
+	if strings.Contains(dynamicBody, "state.channels = next;") {
+		t.Fatal("ui/dynamic-channels reorder script still relies on optimistic post-success assignment")
+	}
 	for _, marker := range []string{
 		"await api(`/api/dynamic-channels/${queryID}/channels/reorder`",
-		`state.channels = next;`,
+		`await loadGeneratedChannels();`,
 	} {
 		if !strings.Contains(dynamicBody, marker) {
 			t.Fatalf("GET /ui/dynamic-channels/{queryID} missing marker %q", marker)
@@ -2669,6 +2721,104 @@ func TestAdminDVRLineupReloadRunTimeoutExpiryLogsFailure(t *testing.T) {
 	}
 }
 
+func TestAdminRoutesDVRLineupReloadStatusExposed(t *testing.T) {
+	newHarness := func(t *testing.T) (*AdminHandler, *fakeDVRService, *http.ServeMux, func()) {
+		t.Helper()
+
+		store, err := sqlite.Open(":memory:")
+		if err != nil {
+			t.Fatalf("Open() error = %v", err)
+		}
+
+		channelsSvc := channels.NewService(store)
+		handler, err := NewAdminHandler(store, channelsSvc)
+		if err != nil {
+			store.Close()
+			t.Fatalf("NewAdminHandler() error = %v", err)
+		}
+		handler.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+		fakeDVR := &fakeDVRService{}
+		handler.SetDVRService(fakeDVR)
+
+		mux := http.NewServeMux()
+		handler.RegisterRoutes(mux, "")
+
+		cleanup := func() {
+			handler.Close()
+			store.Close()
+		}
+		return handler, fakeDVR, mux, cleanup
+	}
+
+	t.Run("QueuedRunningAndSuccess", func(t *testing.T) {
+		handler, fakeDVR, mux, cleanup := newHarness(t)
+		defer cleanup()
+
+		handler.dvrLineupReloadDebounce = 80 * time.Millisecond
+		handler.dvrLineupReloadMaxWait = 200 * time.Millisecond
+		fakeDVR.reloadStartedCh = make(chan struct{}, 1)
+		fakeDVR.reloadReleaseCh = make(chan struct{})
+
+		handler.enqueueDVRLineupReload("status_success")
+
+		var queued dvrConfigStateResponse
+		doJSON(t, mux, http.MethodGet, "/api/admin/dvr", nil, http.StatusOK, &queued)
+		if queued.LineupReloadStatus == nil {
+			t.Fatal("queued lineup_reload_status = nil, want queued snapshot")
+		}
+		if !queued.LineupReloadStatus.Queued {
+			t.Fatalf("queued lineup_reload_status.queued = %v, want true", queued.LineupReloadStatus.Queued)
+		}
+
+		select {
+		case <-fakeDVR.reloadStartedCh:
+		case <-time.After(time.Second):
+			t.Fatal("queued reload did not start")
+		}
+
+		var running dvrConfigStateResponse
+		doJSON(t, mux, http.MethodGet, "/api/admin/dvr", nil, http.StatusOK, &running)
+		if running.LineupReloadStatus == nil {
+			t.Fatal("running lineup_reload_status = nil, want running snapshot")
+		}
+		if !running.LineupReloadStatus.Running {
+			t.Fatalf("running lineup_reload_status.running = %v, want true", running.LineupReloadStatus.Running)
+		}
+
+		close(fakeDVR.reloadReleaseCh)
+
+		waitForCondition(t, time.Second, "lineup reload success snapshot", func() bool {
+			var completed dvrConfigStateResponse
+			doJSON(t, mux, http.MethodGet, "/api/admin/dvr", nil, http.StatusOK, &completed)
+			return completed.LineupReloadStatus != nil &&
+				!completed.LineupReloadStatus.Queued &&
+				!completed.LineupReloadStatus.Running &&
+				completed.LineupReloadStatus.LastStatus == asyncWorkerStatusSuccess &&
+				completed.LineupReloadStatus.LastSuccessAt > 0
+		})
+	})
+
+	t.Run("Failure", func(t *testing.T) {
+		handler, fakeDVR, mux, cleanup := newHarness(t)
+		defer cleanup()
+
+		handler.dvrLineupReloadDebounce = time.Millisecond
+		handler.dvrLineupReloadMaxWait = 10 * time.Millisecond
+		fakeDVR.reloadErr = errors.New("reload status boom")
+
+		handler.enqueueDVRLineupReload("status_failure")
+
+		waitForCondition(t, time.Second, "lineup reload failure snapshot", func() bool {
+			var payload dvrConfigStateResponse
+			doJSON(t, mux, http.MethodGet, "/api/admin/dvr", nil, http.StatusOK, &payload)
+			return payload.LineupReloadStatus != nil &&
+				payload.LineupReloadStatus.LastStatus == asyncWorkerStatusError &&
+				strings.Contains(payload.LineupReloadStatus.LastError, "reload status boom")
+		})
+	})
+}
+
 func TestAdminRoutesDynamicChannelQueryValidation(t *testing.T) {
 	ctx := context.Background()
 
@@ -4663,6 +4813,312 @@ func TestAdminRoutesDynamicSyncDeleteCancelsInFlightAndCleansState(t *testing.T)
 	if len(channelsResp.Channels) != 0 {
 		t.Fatalf("len(channels) = %d, want 0 after delete", len(channelsResp.Channels))
 	}
+}
+
+func TestAdminRoutesAsyncSyncStatusVisibleInReadAPIs(t *testing.T) {
+	t.Run("ChannelSyncSuccessAndFailure", func(t *testing.T) {
+		t.Run("Success", func(t *testing.T) {
+			ctx := context.Background()
+
+			store, err := sqlite.Open(":memory:")
+			if err != nil {
+				t.Fatalf("Open() error = %v", err)
+			}
+			defer store.Close()
+
+			if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+				{
+					ItemKey:    "src:status:news",
+					ChannelKey: "status:news",
+					Name:       "Status News",
+					Group:      "News",
+					StreamURL:  "http://example.com/status-news.ts",
+				},
+			}); err != nil {
+				t.Fatalf("UpsertPlaylistItems() error = %v", err)
+			}
+
+			blocking := &blockingSyncChannelsService{
+				ChannelsService:        channels.NewService(store),
+				blockSourceSyncStarted: make(chan struct{}, 1),
+				blockSourceSyncRelease: make(chan struct{}),
+			}
+
+			handler, err := NewAdminHandler(store, blocking)
+			if err != nil {
+				t.Fatalf("NewAdminHandler() error = %v", err)
+			}
+			defer handler.Close()
+
+			mux := http.NewServeMux()
+			handler.RegisterRoutes(mux, "")
+
+			var created catalogChannelResponse
+			doJSON(t, mux, http.MethodPost, "/api/channels", map[string]any{
+				"item_key": "src:status:news",
+				"dynamic_rule": map[string]any{
+					"enabled":      true,
+					"group_name":   "News",
+					"search_query": "status",
+				},
+			}, http.StatusOK, &created)
+			if created.DynamicSync == nil {
+				t.Fatal("created.dynamic_sync = nil, want queued or running snapshot")
+			}
+			if !created.DynamicSync.Queued && !created.DynamicSync.Running {
+				t.Fatalf("created dynamic_sync queued/running = %v/%v, want one active state", created.DynamicSync.Queued, created.DynamicSync.Running)
+			}
+
+			select {
+			case <-blocking.blockSourceSyncStarted:
+			case <-time.After(time.Second):
+				t.Fatal("channel dynamic sync did not start")
+			}
+
+			waitForCondition(t, time.Second, "channel dynamic sync running snapshot", func() bool {
+				var payload struct {
+					Channels []catalogChannelResponse `json:"channels"`
+				}
+				doJSON(t, mux, http.MethodGet, "/api/channels", nil, http.StatusOK, &payload)
+				for _, channel := range payload.Channels {
+					if channel.ChannelID == created.ChannelID {
+						return channel.DynamicSync != nil && channel.DynamicSync.Running
+					}
+				}
+				return false
+			})
+
+			close(blocking.blockSourceSyncRelease)
+
+			waitForCondition(t, time.Second, "channel dynamic sync success snapshot", func() bool {
+				var payload struct {
+					Channels []catalogChannelResponse `json:"channels"`
+				}
+				doJSON(t, mux, http.MethodGet, "/api/channels", nil, http.StatusOK, &payload)
+				for _, channel := range payload.Channels {
+					if channel.ChannelID == created.ChannelID {
+						return channel.DynamicSync != nil &&
+							!channel.DynamicSync.Queued &&
+							!channel.DynamicSync.Running &&
+							channel.DynamicSync.LastStatus == asyncWorkerStatusSuccess &&
+							channel.DynamicSync.LastSuccessAt > 0
+					}
+				}
+				return false
+			})
+		})
+
+		t.Run("Failure", func(t *testing.T) {
+			ctx := context.Background()
+
+			store, err := sqlite.Open(":memory:")
+			if err != nil {
+				t.Fatalf("Open() error = %v", err)
+			}
+			defer store.Close()
+
+			if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+				{
+					ItemKey:    "src:status:failure",
+					ChannelKey: "status:failure",
+					Name:       "Status Failure",
+					Group:      "News",
+					StreamURL:  "http://example.com/status-failure.ts",
+				},
+			}); err != nil {
+				t.Fatalf("UpsertPlaylistItems() error = %v", err)
+			}
+
+			blocking := &blockingSyncChannelsService{
+				ChannelsService:        channels.NewService(store),
+				blockSourceSyncStarted: make(chan struct{}, 1),
+				blockSourceSyncRelease: make(chan struct{}),
+				sourceSyncErr:          errors.New("source status boom"),
+			}
+
+			handler, err := NewAdminHandler(store, blocking)
+			if err != nil {
+				t.Fatalf("NewAdminHandler() error = %v", err)
+			}
+			defer handler.Close()
+
+			mux := http.NewServeMux()
+			handler.RegisterRoutes(mux, "")
+
+			var created catalogChannelResponse
+			doJSON(t, mux, http.MethodPost, "/api/channels", map[string]any{
+				"item_key": "src:status:failure",
+				"dynamic_rule": map[string]any{
+					"enabled":      true,
+					"group_name":   "News",
+					"search_query": "status",
+				},
+			}, http.StatusOK, &created)
+
+			select {
+			case <-blocking.blockSourceSyncStarted:
+			case <-time.After(time.Second):
+				t.Fatal("channel dynamic sync failure case did not start")
+			}
+
+			close(blocking.blockSourceSyncRelease)
+
+			waitForCondition(t, time.Second, "channel dynamic sync failure snapshot", func() bool {
+				var payload struct {
+					Channels []catalogChannelResponse `json:"channels"`
+				}
+				doJSON(t, mux, http.MethodGet, "/api/channels", nil, http.StatusOK, &payload)
+				for _, channel := range payload.Channels {
+					if channel.ChannelID == created.ChannelID {
+						return channel.DynamicSync != nil &&
+							channel.DynamicSync.LastStatus == asyncWorkerStatusError &&
+							strings.Contains(channel.DynamicSync.LastError, "source status boom")
+					}
+				}
+				return false
+			})
+		})
+	})
+
+	t.Run("DynamicBlockSyncSuccessAndFailure", func(t *testing.T) {
+		t.Run("Success", func(t *testing.T) {
+			ctx := context.Background()
+
+			store, err := sqlite.Open(":memory:")
+			if err != nil {
+				t.Fatalf("Open() error = %v", err)
+			}
+			defer store.Close()
+
+			if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+				{
+					ItemKey:    "src:block:success",
+					ChannelKey: "block:success",
+					Name:       "Block Success",
+					Group:      "Sports",
+					StreamURL:  "http://example.com/block-success.ts",
+				},
+			}); err != nil {
+				t.Fatalf("UpsertPlaylistItems() error = %v", err)
+			}
+
+			blocking := &blockingSyncChannelsService{
+				ChannelsService:  channels.NewService(store),
+				blockSyncStarted: make(chan struct{}, 1),
+				blockSyncRelease: make(chan struct{}),
+			}
+
+			handler, err := NewAdminHandler(store, blocking)
+			if err != nil {
+				t.Fatalf("NewAdminHandler() error = %v", err)
+			}
+			defer handler.Close()
+
+			mux := http.NewServeMux()
+			handler.RegisterRoutes(mux, "")
+
+			var created dynamicChannelQueryResponse
+			doJSON(t, mux, http.MethodPost, "/api/dynamic-channels", map[string]any{
+				"name":         "Status Block",
+				"group_names":  []string{"Sports"},
+				"search_query": "block",
+			}, http.StatusOK, &created)
+			if created.SyncStatus == nil {
+				t.Fatal("created.sync_status = nil, want queued or running snapshot")
+			}
+			if !created.SyncStatus.Queued && !created.SyncStatus.Running {
+				t.Fatalf("created sync_status queued/running = %v/%v, want one active state", created.SyncStatus.Queued, created.SyncStatus.Running)
+			}
+
+			select {
+			case <-blocking.blockSyncStarted:
+			case <-time.After(time.Second):
+				t.Fatal("dynamic block sync did not start")
+			}
+
+			waitForCondition(t, time.Second, "dynamic block sync running snapshot", func() bool {
+				var payload dynamicChannelQueryResponse
+				doJSON(t, mux, http.MethodGet, fmt.Sprintf("/api/dynamic-channels/%d", created.QueryID), nil, http.StatusOK, &payload)
+				return payload.SyncStatus != nil && payload.SyncStatus.Running
+			})
+
+			close(blocking.blockSyncRelease)
+
+			waitForCondition(t, time.Second, "dynamic block sync success snapshot", func() bool {
+				var payload dynamicChannelQueryResponse
+				doJSON(t, mux, http.MethodGet, fmt.Sprintf("/api/dynamic-channels/%d", created.QueryID), nil, http.StatusOK, &payload)
+				return payload.SyncStatus != nil &&
+					!payload.SyncStatus.Queued &&
+					!payload.SyncStatus.Running &&
+					payload.SyncStatus.LastStatus == asyncWorkerStatusSuccess &&
+					payload.SyncStatus.LastSuccessAt > 0
+			})
+		})
+
+		t.Run("Failure", func(t *testing.T) {
+			ctx := context.Background()
+
+			store, err := sqlite.Open(":memory:")
+			if err != nil {
+				t.Fatalf("Open() error = %v", err)
+			}
+			defer store.Close()
+
+			if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+				{
+					ItemKey:    "src:block:failure",
+					ChannelKey: "block:failure",
+					Name:       "Block Failure",
+					Group:      "Sports",
+					StreamURL:  "http://example.com/block-failure.ts",
+				},
+			}); err != nil {
+				t.Fatalf("UpsertPlaylistItems() error = %v", err)
+			}
+
+			blocking := &blockingSyncChannelsService{
+				ChannelsService:  channels.NewService(store),
+				blockSyncStarted: make(chan struct{}, 1),
+				blockSyncRelease: make(chan struct{}),
+				blockSyncErr:     errors.New("block status boom"),
+			}
+
+			handler, err := NewAdminHandler(store, blocking)
+			if err != nil {
+				t.Fatalf("NewAdminHandler() error = %v", err)
+			}
+			defer handler.Close()
+
+			mux := http.NewServeMux()
+			handler.RegisterRoutes(mux, "")
+
+			var created dynamicChannelQueryResponse
+			doJSON(t, mux, http.MethodPost, "/api/dynamic-channels", map[string]any{
+				"name":         "Status Block Failure",
+				"group_names":  []string{"Sports"},
+				"search_query": "block",
+			}, http.StatusOK, &created)
+
+			select {
+			case <-blocking.blockSyncStarted:
+			case <-time.After(time.Second):
+				t.Fatal("dynamic block failure sync did not start")
+			}
+
+			close(blocking.blockSyncRelease)
+
+			waitForCondition(t, time.Second, "dynamic block sync failure snapshot", func() bool {
+				var payload struct {
+					Queries    []dynamicChannelQueryResponse `json:"queries"`
+					SyncStatus *asyncWorkerStatusResponse    `json:"sync_status"`
+				}
+				doJSON(t, mux, http.MethodGet, "/api/dynamic-channels", nil, http.StatusOK, &payload)
+				return payload.SyncStatus != nil &&
+					payload.SyncStatus.LastStatus == asyncWorkerStatusError &&
+					strings.Contains(payload.SyncStatus.LastError, "block status boom")
+			})
+		})
+	})
 }
 
 func TestAdminRoutesClearSourceHealth(t *testing.T) {
@@ -6859,6 +7315,14 @@ func TestAdminRoutesDVRFlow(t *testing.T) {
 	if !testResult.Reachable {
 		t.Fatal("testResult.reachable = false, want true")
 	}
+	if !fakeDVR.lastTestRequest.AllProviders {
+		t.Fatal("default /api/admin/dvr/test request did not enable all_providers")
+	}
+
+	doJSON(t, mux, http.MethodPost, "/api/admin/dvr/test?provider=jellyfin", nil, http.StatusOK, &testResult)
+	if got, want := fakeDVR.lastTestRequest.Provider, dvr.ProviderJellyfin; got != want {
+		t.Fatalf("test provider scope = %q, want %q", got, want)
+	}
 
 	var lineupResp struct {
 		Lineups []dvr.DVRLineup `json:"lineups"`
@@ -6901,6 +7365,14 @@ func TestAdminRoutesDVRFlow(t *testing.T) {
 	}, http.StatusOK, &reverseResult)
 	if !fakeDVR.lastReverseIncludeDynamic {
 		t.Fatal("reverse sync include_dynamic = false, want true")
+	}
+
+	doJSON(t, mux, http.MethodGet, "/api/admin/dvr", nil, http.StatusOK, &state)
+	if state.LastReverseSync == nil {
+		t.Fatal("GET /api/admin/dvr last_reverse_sync = nil, want non-nil after reverse sync")
+	}
+	if got, want := state.LastReverseSync.LineupID, "USA-MN22577-X"; got != want {
+		t.Fatalf("GET /api/admin/dvr last_reverse_sync.lineup_id = %q, want %q", got, want)
 	}
 
 	var channelMapping dvr.ChannelMapping
@@ -7515,9 +7987,51 @@ func TestAdminRoutesDVRMappingsPaginationAndValidation(t *testing.T) {
 		t.Fatalf("invalid limit status = %d, want %d", invalidLimit.Code, http.StatusBadRequest)
 	}
 
+	invalidEnabledOnly := doRaw(t, mux, http.MethodGet, "/api/channels/dvr?enabled_only=banana", nil)
+	if invalidEnabledOnly.Code != http.StatusBadRequest {
+		t.Fatalf("invalid enabled_only status = %d, want %d", invalidEnabledOnly.Code, http.StatusBadRequest)
+	}
+	if !strings.Contains(invalidEnabledOnly.Body.String(), "enabled_only must be a boolean") {
+		t.Fatalf("invalid enabled_only body = %q, want boolean validation error", invalidEnabledOnly.Body.String())
+	}
+
+	invalidIncludeDynamic := doRaw(t, mux, http.MethodGet, "/api/channels/dvr?include_dynamic=banana", nil)
+	if invalidIncludeDynamic.Code != http.StatusBadRequest {
+		t.Fatalf("invalid include_dynamic status = %d, want %d", invalidIncludeDynamic.Code, http.StatusBadRequest)
+	}
+	if !strings.Contains(invalidIncludeDynamic.Body.String(), "include_dynamic must be a boolean") {
+		t.Fatalf("invalid include_dynamic body = %q, want boolean validation error", invalidIncludeDynamic.Body.String())
+	}
+
 	negativeOffset := doRaw(t, mux, http.MethodGet, "/api/channels/dvr?offset=-1", nil)
 	if negativeOffset.Code != http.StatusBadRequest {
 		t.Fatalf("negative offset status = %d, want %d", negativeOffset.Code, http.StatusBadRequest)
+	}
+}
+
+func TestAdminRoutesDVRLineupsRejectInvalidRefreshQuery(t *testing.T) {
+	store, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	channelsSvc := channels.NewService(store)
+	handler, err := NewAdminHandler(store, channelsSvc)
+	if err != nil {
+		t.Fatalf("NewAdminHandler() error = %v", err)
+	}
+	handler.SetDVRService(&fakeDVRService{})
+
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux, "")
+
+	rec := doRaw(t, mux, http.MethodGet, "/api/admin/dvr/lineups?refresh=banana", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid refresh status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	if !strings.Contains(rec.Body.String(), "refresh must be a boolean") {
+		t.Fatalf("invalid refresh body = %q, want boolean validation error", rec.Body.String())
 	}
 }
 
@@ -7909,6 +8423,79 @@ func TestAdminRoutesChannelDVRReverseSyncDetachedFromClientCancellation(t *testi
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for channel DVR reverse-sync context observation")
+	}
+}
+
+func TestAdminRoutesDVRReverseSyncCloseWaitsForDetachedWork(t *testing.T) {
+	store, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	channelsSvc := channels.NewService(store)
+	handler, err := NewAdminHandler(store, channelsSvc)
+	if err != nil {
+		t.Fatalf("NewAdminHandler() error = %v", err)
+	}
+
+	fakeDVR := &fakeDVRService{
+		reverseSyncResult: dvr.ReverseSyncResult{
+			Provider: "channels",
+			BaseURL:  "http://channels.lan:8089",
+			LineupID: "USA-MN22577-X",
+		},
+		reverseSyncDelay:     5 * time.Second,
+		reverseSyncStartedCh: make(chan struct{}, 1),
+		reverseSyncDoneCh:    make(chan struct{}, 1),
+		reverseSyncCtxErrCh:  make(chan error, 1),
+	}
+	handler.SetDVRService(fakeDVR)
+
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux, "")
+
+	responseCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		responseCh <- doRaw(t, mux, http.MethodPost, "/api/admin/dvr/reverse-sync", map[string]any{
+			"lineup_id": "USA-MN22577-X",
+		})
+	}()
+
+	select {
+	case <-fakeDVR.reverseSyncStartedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for DVR reverse-sync start")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		handler.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler.Close() did not return while detached DVR reverse-sync was in-flight")
+	}
+
+	select {
+	case rec := <-responseCh:
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST /api/admin/dvr/reverse-sync status = %d, want %d", rec.Code, http.StatusInternalServerError)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reverse-sync handler to return after Close()")
+	}
+
+	select {
+	case ctxErr := <-fakeDVR.reverseSyncCtxErrCh:
+		if !errors.Is(ctxErr, context.Canceled) {
+			t.Fatalf("reverse-sync context error after Close() = %v, want context.Canceled", ctxErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for reverse-sync close context observation")
 	}
 }
 
@@ -8401,6 +8988,7 @@ func TestAdminRoutesDVRPutOversizeJSONDoesNotMutateConfig(t *testing.T) {
 type fakeDVRService struct {
 	state                     dvr.ConfigState
 	testResult                dvr.TestResult
+	lastTestRequest           dvr.TestRequest
 	lineups                   []dvr.DVRLineup
 	syncResult                dvr.SyncResult
 	syncErr                   error
@@ -8578,7 +9166,8 @@ func (f *fakeDVRService) UpdateConfig(ctx context.Context, instance dvr.Instance
 	return f.state, nil
 }
 
-func (f *fakeDVRService) TestConnection(context.Context) (dvr.TestResult, error) {
+func (f *fakeDVRService) TestConnection(_ context.Context, req dvr.TestRequest) (dvr.TestResult, error) {
+	f.lastTestRequest = req
 	return f.testResult, nil
 }
 
@@ -8627,6 +9216,8 @@ func (f *fakeDVRService) Sync(ctx context.Context, req dvr.SyncRequest) (dvr.Syn
 	}
 	result := f.syncResult
 	result.DryRun = req.DryRun
+	copied := result
+	f.state.LastSync = &copied
 	return result, nil
 }
 
@@ -8654,6 +9245,8 @@ func (f *fakeDVRService) ReverseSync(ctx context.Context, req dvr.ReverseSyncReq
 	if req.LineupID != "" {
 		result.LineupID = req.LineupID
 	}
+	copied := result
+	f.state.LastReverseSync = &copied
 	return result, nil
 }
 
@@ -8686,6 +9279,8 @@ func (f *fakeDVRService) ReverseSyncChannel(ctx context.Context, channelID int64
 	if channelID == 0 {
 		result.ImportedCount = 0
 	}
+	copied := result
+	f.state.LastReverseSync = &copied
 	return result, nil
 }
 
@@ -9058,8 +9653,8 @@ func (s *syncObservedChannelsService) Reorder(ctx context.Context, channelIDs []
 	return s.base.Reorder(ctx, channelIDs)
 }
 
-func (s *syncObservedChannelsService) Update(ctx context.Context, channelID int64, guideName *string, enabled *bool, dynamicRule *channels.DynamicSourceRule) (channels.Channel, error) {
-	return s.base.Update(ctx, channelID, guideName, enabled, dynamicRule)
+func (s *syncObservedChannelsService) Update(ctx context.Context, channelID int64, guideName *string, enabled *bool, dynamicRule *channels.DynamicSourceRule, qualityFloor *channels.QualityFloor) (channels.Channel, error) {
+	return s.base.Update(ctx, channelID, guideName, enabled, dynamicRule, qualityFloor)
 }
 
 func (s *syncObservedChannelsService) SyncDynamicSources(ctx context.Context, channelID int64, matchedItemKeys []string) (channels.DynamicSourceSyncResult, error) {
@@ -9454,10 +10049,12 @@ type blockingSyncChannelsService struct {
 	// Block sync (SyncDynamicChannelBlocks) control.
 	blockSyncStarted chan struct{}
 	blockSyncRelease chan struct{}
+	blockSyncErr     error
 
 	// Channel source sync (SyncDynamicSources) control.
 	blockSourceSyncStarted chan struct{}
 	blockSourceSyncRelease chan struct{}
+	sourceSyncErr          error
 }
 
 func (b *blockingSyncChannelsService) SupportsSourceScopedDynamicChannelBlocks() bool {
@@ -9482,6 +10079,9 @@ func (b *blockingSyncChannelsService) SyncDynamicChannelBlocks(ctx context.Conte
 			return channels.DynamicChannelSyncResult{}, ctx.Err()
 		}
 	}
+	if b.blockSyncErr != nil {
+		return channels.DynamicChannelSyncResult{}, b.blockSyncErr
+	}
 	return b.ChannelsService.SyncDynamicChannelBlocks(ctx)
 }
 
@@ -9498,6 +10098,9 @@ func (b *blockingSyncChannelsService) SyncDynamicSources(ctx context.Context, ch
 		case <-ctx.Done():
 			return channels.DynamicSourceSyncResult{}, ctx.Err()
 		}
+	}
+	if b.sourceSyncErr != nil {
+		return channels.DynamicSourceSyncResult{}, b.sourceSyncErr
 	}
 	return b.ChannelsService.SyncDynamicSources(ctx, channelID, matchedItemKeys)
 }

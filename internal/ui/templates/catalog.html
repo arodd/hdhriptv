@@ -385,21 +385,21 @@
     <section class="panel">
       <h2>Groups</h2>
       <div class="panel-body">
-        <button id="group-all" type="button" class="group-item active">
-          <span>All groups</span>
-          <span id="group-all-count"></span>
-        </button>
-        <ul id="group-list"></ul>
-
         <div class="source-picker" id="source-picker-section" hidden>
           <div class="source-picker-label">Playlist Source Filter</div>
           <div id="source-chips" class="selected-groups"></div>
           <div class="source-picker-controls">
             <button id="source-toggle" type="button">Select Sources</button>
-            <button id="source-clear" type="button">All Sources</button>
+            <button id="source-clear" type="button">Clear</button>
           </div>
           <div id="source-dropdown" class="source-dropdown" hidden></div>
         </div>
+
+        <button id="group-all" type="button" class="group-item active">
+          <span>All groups</span>
+          <span id="group-all-count"></span>
+        </button>
+        <ul id="group-list"></ul>
       </div>
     </section>
 
@@ -989,6 +989,7 @@
         enabled: true,
         group_name: groupNames.length > 0 ? groupNames[0] : "",
         group_names: groupNames,
+        source_ids: normalizeSourceIDs(state.sourceIds),
         search_query: searchQuery,
         search_regex: Boolean(state.qRegex),
       };

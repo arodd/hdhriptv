@@ -377,6 +377,81 @@ func (s *Store) UpsertChannelDVRMapping(
 	return s.GetChannelDVRMapping(ctx, mapping.DVRInstanceID, mapping.ChannelID)
 }
 
+func (s *Store) ApplyChannelDVRMappings(ctx context.Context, mappings []dvr.ChannelMapping) error {
+	if len(mappings) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin channel dvr mapping transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	for _, mapping := range mappings {
+		if mapping.ChannelID <= 0 {
+			return fmt.Errorf("channel_id must be greater than zero")
+		}
+		if mapping.DVRInstanceID <= 0 {
+			return fmt.Errorf("dvr_instance_id must be greater than zero")
+		}
+
+		mapping.DVRLineupID = strings.TrimSpace(mapping.DVRLineupID)
+		mapping.DVRLineupChannel = strings.TrimSpace(mapping.DVRLineupChannel)
+		mapping.DVRStationRef = strings.TrimSpace(mapping.DVRStationRef)
+		mapping.DVRCallsignHint = strings.TrimSpace(mapping.DVRCallsignHint)
+		if mapping.DVRLineupID == "" {
+			return fmt.Errorf("dvr_lineup_id is required")
+		}
+		if mapping.DVRLineupChannel == "" && mapping.DVRStationRef == "" {
+			return fmt.Errorf("dvr_lineup_channel or dvr_station_ref is required")
+		}
+
+		var exists int
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT 1 FROM published_channels WHERE channel_id = ?`,
+			mapping.ChannelID,
+		).Scan(&exists); err != nil {
+			if err == sql.ErrNoRows {
+				return channels.ErrChannelNotFound
+			}
+			return fmt.Errorf("validate channel exists: %w", err)
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO published_channel_dvr_map (
+				channel_id,
+				dvr_instance_id,
+				dvr_lineup_id,
+				dvr_lineup_channel,
+				dvr_station_ref,
+				dvr_callsign_hint
+			)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(channel_id, dvr_instance_id) DO UPDATE SET
+				dvr_lineup_id = excluded.dvr_lineup_id,
+				dvr_lineup_channel = excluded.dvr_lineup_channel,
+				dvr_station_ref = excluded.dvr_station_ref,
+				dvr_callsign_hint = excluded.dvr_callsign_hint
+		`,
+			mapping.ChannelID,
+			mapping.DVRInstanceID,
+			mapping.DVRLineupID,
+			mapping.DVRLineupChannel,
+			mapping.DVRStationRef,
+			mapping.DVRCallsignHint,
+		); err != nil {
+			return fmt.Errorf("upsert channel dvr mapping: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit channel dvr mapping transaction: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) DeleteChannelDVRMapping(ctx context.Context, dvrInstanceID, channelID int64) error {
 	if channelID <= 0 {
 		return fmt.Errorf("channel_id must be greater than zero")

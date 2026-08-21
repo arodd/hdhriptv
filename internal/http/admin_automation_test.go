@@ -311,6 +311,8 @@ func TestAdminAutomationRoutesLifecycle(t *testing.T) {
 		jobs.StatusSuccess,
 		"",
 		"dvr lineup sync complete",
+		0,
+		0,
 		time.Now().UTC().Unix(),
 	); err != nil {
 		t.Fatalf("FinishRun(dvr_lineup_sync) error = %v", err)
@@ -1250,7 +1252,7 @@ func TestAdminAutomationListJobRunsHighOffsetPagination(t *testing.T) {
 			t.Fatalf("CreateRun(%d) error = %v", i, err)
 		}
 		if i%5 != 0 {
-			if err := store.FinishRun(ctx, runID, jobs.StatusSuccess, "", "", startedBase+int64(i/2)+1); err != nil {
+			if err := store.FinishRun(ctx, runID, jobs.StatusSuccess, "", "", 0, 0, startedBase+int64(i/2)+1); err != nil {
 				t.Fatalf("FinishRun(%d) error = %v", i, err)
 			}
 		}
@@ -1467,6 +1469,307 @@ func TestAdminAutomationPutRollsBackOnSchedulerReloadFailure(t *testing.T) {
 	if after.AutoPrioritize.CronSpec != before.AutoPrioritize.CronSpec {
 		t.Fatalf("auto_prioritize.cron_spec after rollback = %q, want %q", after.AutoPrioritize.CronSpec, before.AutoPrioritize.CronSpec)
 	}
+	if after.Analyzer.SampleSeconds != before.Analyzer.SampleSeconds {
+		t.Fatalf("analyzer.sample_seconds after rollback = %d, want %d", after.Analyzer.SampleSeconds, before.Analyzer.SampleSeconds)
+	}
+}
+
+func TestAdminAutomationPutReloadsAnalyzerRuntimeForProbeSettings(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	if err := store.SetSettings(ctx, map[string]string{
+		sqlite.SettingAnalyzerSampleSeconds: "3",
+	}); err != nil {
+		t.Fatalf("SetSettings(seed) error = %v", err)
+	}
+
+	channelsSvc := channels.NewService(store)
+
+	runner, err := jobs.NewRunner(store)
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+	defer runner.Close()
+
+	schedulerSvc, err := scheduler.New(store, nil)
+	if err != nil {
+		t.Fatalf("scheduler.New() error = %v", err)
+	}
+	if err := schedulerSvc.RegisterJob(jobs.JobPlaylistSync, func(context.Context, string) error { return nil }); err != nil {
+		t.Fatalf("RegisterJob(playlist_sync) error = %v", err)
+	}
+	if err := schedulerSvc.RegisterJob(jobs.JobAutoPrioritize, func(context.Context, string) error { return nil }); err != nil {
+		t.Fatalf("RegisterJob(auto_prioritize) error = %v", err)
+	}
+	if err := schedulerSvc.LoadFromSettings(ctx); err != nil {
+		t.Fatalf("LoadFromSettings() error = %v", err)
+	}
+	schedulerSvc.Start()
+	defer func() { <-schedulerSvc.Stop().Done() }()
+
+	analyzerReloader := &capturingAnalyzerReloader{}
+	handler, err := NewAdminHandler(store, channelsSvc, AutomationDeps{
+		Settings:  store,
+		Scheduler: schedulerSvc,
+		Runner:    runner,
+		JobFuncs: map[string]jobs.JobFunc{
+			jobs.JobPlaylistSync:   func(context.Context, *jobs.RunContext) error { return nil },
+			jobs.JobAutoPrioritize: func(context.Context, *jobs.RunContext) error { return nil },
+		},
+		ReloadAnalyzer: analyzerReloader.Reload,
+	})
+	if err != nil {
+		t.Fatalf("NewAdminHandler() error = %v", err)
+	}
+
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux, "")
+
+	rec := doRaw(t, mux, http.MethodPut, "/api/admin/automation", map[string]any{
+		"analyzer": map[string]any{
+			"sample_seconds": 9,
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/admin/automation status = %d, want %d, body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if analyzerReloader.ReloadCalls() != 1 {
+		t.Fatalf("ReloadAnalyzer() calls = %d, want 1", analyzerReloader.ReloadCalls())
+	}
+
+	var state automationStateResponse
+	doJSON(t, mux, http.MethodGet, "/api/admin/automation", nil, http.StatusOK, &state)
+	if state.Analyzer.SampleSeconds != 9 {
+		t.Fatalf("analyzer.sample_seconds after reload = %d, want 9", state.Analyzer.SampleSeconds)
+	}
+}
+
+func TestAdminAutomationPutClearsAutoPrioritizeCacheWhenProbeSettingsChange(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertStreamMetric(ctx, jobs.StreamMetric{ItemKey: "src:test:1", AnalyzedAt: time.Now().UTC().Unix()}); err != nil {
+		t.Fatalf("UpsertStreamMetric(seed) error = %v", err)
+	}
+
+	channelsSvc := channels.NewService(store)
+	runner, err := jobs.NewRunner(store)
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+	defer runner.Close()
+
+	schedulerSvc, err := scheduler.New(store, nil)
+	if err != nil {
+		t.Fatalf("scheduler.New() error = %v", err)
+	}
+	if err := schedulerSvc.RegisterJob(jobs.JobPlaylistSync, func(context.Context, string) error { return nil }); err != nil {
+		t.Fatalf("RegisterJob(playlist_sync) error = %v", err)
+	}
+	if err := schedulerSvc.RegisterJob(jobs.JobAutoPrioritize, func(context.Context, string) error { return nil }); err != nil {
+		t.Fatalf("RegisterJob(auto_prioritize) error = %v", err)
+	}
+	if err := schedulerSvc.LoadFromSettings(ctx); err != nil {
+		t.Fatalf("LoadFromSettings() error = %v", err)
+	}
+	schedulerSvc.Start()
+	defer func() { <-schedulerSvc.Stop().Done() }()
+
+	trackingStore := &trackingAutomationSettingsStore{AutomationSettingsStore: store}
+	handler, err := NewAdminHandler(store, channelsSvc, AutomationDeps{
+		Settings:  trackingStore,
+		Scheduler: schedulerSvc,
+		Runner:    runner,
+		JobFuncs: map[string]jobs.JobFunc{
+			jobs.JobPlaylistSync:   func(context.Context, *jobs.RunContext) error { return nil },
+			jobs.JobAutoPrioritize: func(context.Context, *jobs.RunContext) error { return nil },
+		},
+		ReloadAnalyzer: func(context.Context) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewAdminHandler() error = %v", err)
+	}
+
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux, "")
+
+	rec := doRaw(t, mux, http.MethodPut, "/api/admin/automation", map[string]any{
+		"analyzer": map[string]any{
+			"sample_seconds": 9,
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/admin/automation status = %d, want %d, body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if trackingStore.deleteCalls != 1 {
+		t.Fatalf("DeleteAllStreamMetrics() calls = %d, want 1", trackingStore.deleteCalls)
+	}
+	if _, err := store.GetStreamMetric(ctx, "src:test:1"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("GetStreamMetric(src:test:1) error = %v, want sql.ErrNoRows after invalidation", err)
+	}
+}
+
+func TestAdminAutomationPutDoesNotClearAutoPrioritizeCacheForScopeOnlyChange(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	seedMetric := jobs.StreamMetric{ItemKey: "src:test:1", AnalyzedAt: time.Now().UTC().Unix()}
+	if err := store.UpsertStreamMetric(ctx, seedMetric); err != nil {
+		t.Fatalf("UpsertStreamMetric(seed) error = %v", err)
+	}
+
+	channelsSvc := channels.NewService(store)
+	runner, err := jobs.NewRunner(store)
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+	defer runner.Close()
+
+	schedulerSvc, err := scheduler.New(store, nil)
+	if err != nil {
+		t.Fatalf("scheduler.New() error = %v", err)
+	}
+	if err := schedulerSvc.RegisterJob(jobs.JobPlaylistSync, func(context.Context, string) error { return nil }); err != nil {
+		t.Fatalf("RegisterJob(playlist_sync) error = %v", err)
+	}
+	if err := schedulerSvc.RegisterJob(jobs.JobAutoPrioritize, func(context.Context, string) error { return nil }); err != nil {
+		t.Fatalf("RegisterJob(auto_prioritize) error = %v", err)
+	}
+	if err := schedulerSvc.LoadFromSettings(ctx); err != nil {
+		t.Fatalf("LoadFromSettings() error = %v", err)
+	}
+	schedulerSvc.Start()
+	defer func() { <-schedulerSvc.Stop().Done() }()
+
+	trackingStore := &trackingAutomationSettingsStore{AutomationSettingsStore: store}
+	handler, err := NewAdminHandler(store, channelsSvc, AutomationDeps{
+		Settings:  trackingStore,
+		Scheduler: schedulerSvc,
+		Runner:    runner,
+		JobFuncs: map[string]jobs.JobFunc{
+			jobs.JobPlaylistSync:   func(context.Context, *jobs.RunContext) error { return nil },
+			jobs.JobAutoPrioritize: func(context.Context, *jobs.RunContext) error { return nil },
+		},
+		ReloadAnalyzer: func(context.Context) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewAdminHandler() error = %v", err)
+	}
+
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux, "")
+
+	rec := doRaw(t, mux, http.MethodPut, "/api/admin/automation", map[string]any{
+		"analyzer": map[string]any{
+			"enabled_only": false,
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/admin/automation status = %d, want %d, body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if trackingStore.deleteCalls != 0 {
+		t.Fatalf("DeleteAllStreamMetrics() calls = %d, want 0", trackingStore.deleteCalls)
+	}
+	if _, err := store.GetStreamMetric(ctx, seedMetric.ItemKey); err != nil {
+		t.Fatalf("GetStreamMetric(%q) error = %v, want cached metric retained", seedMetric.ItemKey, err)
+	}
+}
+
+func TestAdminAutomationPutRollsBackOnAnalyzerReloadFailure(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	if err := store.SetSettings(ctx, map[string]string{
+		sqlite.SettingAnalyzerSampleSeconds: "3",
+	}); err != nil {
+		t.Fatalf("SetSettings(seed) error = %v", err)
+	}
+
+	channelsSvc := channels.NewService(store)
+
+	runner, err := jobs.NewRunner(store)
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+	defer runner.Close()
+
+	schedulerSvc, err := scheduler.New(store, nil)
+	if err != nil {
+		t.Fatalf("scheduler.New() error = %v", err)
+	}
+	if err := schedulerSvc.RegisterJob(jobs.JobPlaylistSync, func(context.Context, string) error { return nil }); err != nil {
+		t.Fatalf("RegisterJob(playlist_sync) error = %v", err)
+	}
+	if err := schedulerSvc.RegisterJob(jobs.JobAutoPrioritize, func(context.Context, string) error { return nil }); err != nil {
+		t.Fatalf("RegisterJob(auto_prioritize) error = %v", err)
+	}
+	if err := schedulerSvc.LoadFromSettings(ctx); err != nil {
+		t.Fatalf("LoadFromSettings() error = %v", err)
+	}
+	schedulerSvc.Start()
+	defer func() { <-schedulerSvc.Stop().Done() }()
+
+	analyzerReloader := &capturingAnalyzerReloader{
+		firstReloadErr: fmt.Errorf("injected analyzer reload failure"),
+	}
+	handler, err := NewAdminHandler(store, channelsSvc, AutomationDeps{
+		Settings:  store,
+		Scheduler: schedulerSvc,
+		Runner:    runner,
+		JobFuncs: map[string]jobs.JobFunc{
+			jobs.JobPlaylistSync:   func(context.Context, *jobs.RunContext) error { return nil },
+			jobs.JobAutoPrioritize: func(context.Context, *jobs.RunContext) error { return nil },
+		},
+		ReloadAnalyzer: analyzerReloader.Reload,
+	})
+	if err != nil {
+		t.Fatalf("NewAdminHandler() error = %v", err)
+	}
+
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux, "")
+
+	var before automationStateResponse
+	doJSON(t, mux, http.MethodGet, "/api/admin/automation", nil, http.StatusOK, &before)
+
+	rec := doRaw(t, mux, http.MethodPut, "/api/admin/automation", map[string]any{
+		"analyzer": map[string]any{
+			"sample_seconds": 9,
+		},
+	})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("PUT /api/admin/automation status = %d, want %d, body=%s", rec.Code, http.StatusInternalServerError, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "apply automation runtime settings: reload analyzer: injected analyzer reload failure") {
+		t.Fatalf("PUT /api/admin/automation body = %q, want analyzer reload failure marker", rec.Body.String())
+	}
+	if analyzerReloader.ReloadCalls() != 2 {
+		t.Fatalf("ReloadAnalyzer() calls = %d, want 2 (apply + rollback)", analyzerReloader.ReloadCalls())
+	}
+
+	var after automationStateResponse
+	doJSON(t, mux, http.MethodGet, "/api/admin/automation", nil, http.StatusOK, &after)
 	if after.Analyzer.SampleSeconds != before.Analyzer.SampleSeconds {
 		t.Fatalf("analyzer.sample_seconds after rollback = %d, want %d", after.Analyzer.SampleSeconds, before.Analyzer.SampleSeconds)
 	}
@@ -1951,6 +2254,16 @@ func (s *failingAutomationSettingsStore) SetSettings(ctx context.Context, values
 	return s.AutomationSettingsStore.SetSettings(ctx, values)
 }
 
+type trackingAutomationSettingsStore struct {
+	AutomationSettingsStore
+	deleteCalls int
+}
+
+func (s *trackingAutomationSettingsStore) DeleteAllStreamMetrics(ctx context.Context) (int64, error) {
+	s.deleteCalls++
+	return s.AutomationSettingsStore.DeleteAllStreamMetrics(ctx)
+}
+
 type cancelingAutomationSettingsStore struct {
 	AutomationSettingsStore
 	cancelRequest         context.CancelFunc
@@ -2065,6 +2378,29 @@ func (s *blockingAutomationScheduler) LoadFromSettings(ctx context.Context) erro
 	}
 
 	return s.AutomationScheduler.LoadFromSettings(ctx)
+}
+
+type capturingAnalyzerReloader struct {
+	firstReloadErr error
+
+	mu          sync.Mutex
+	reloadCalls int
+}
+
+func (r *capturingAnalyzerReloader) Reload(context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reloadCalls++
+	if r.reloadCalls == 1 && r.firstReloadErr != nil {
+		return r.firstReloadErr
+	}
+	return nil
+}
+
+func (r *capturingAnalyzerReloader) ReloadCalls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reloadCalls
 }
 
 type capturingPlaylistSourceRuntime struct {

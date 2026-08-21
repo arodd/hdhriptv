@@ -14,13 +14,25 @@ import (
 	"github.com/arodd/hdhriptv/internal/jobs"
 )
 
+type dvrConfigStateResponse struct {
+	dvr.ConfigState
+	LineupReloadStatus *asyncWorkerStatusResponse `json:"lineup_reload_status,omitempty"`
+}
+
+func (h *AdminHandler) toDVRConfigStateResponse(state dvr.ConfigState) dvrConfigStateResponse {
+	return dvrConfigStateResponse{
+		ConfigState:        redactDVRConfigStateForAPI(state),
+		LineupReloadStatus: h.dvrLineupReloadStatusSnapshot(),
+	}
+}
+
 func (h *AdminHandler) handleGetDVR(w http.ResponseWriter, r *http.Request) {
 	state, err := h.dvr.GetState(r.Context())
 	if err != nil {
 		http.Error(w, fmt.Sprintf("get dvr state: %v", err), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, redactDVRConfigStateForAPI(state))
+	writeJSON(w, http.StatusOK, h.toDVRConfigStateResponse(state))
 }
 
 func (h *AdminHandler) handlePutDVR(w http.ResponseWriter, r *http.Request) {
@@ -124,6 +136,12 @@ func (h *AdminHandler) handlePutDVR(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !h.beginDetachedDVRWork() {
+		http.Error(w, "admin handler is shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	defer h.endDetachedDVRWork()
+
 	mutationCtx, cancelMutation := h.detachedDVRMutationContext(r.Context())
 	defer cancelMutation()
 
@@ -132,7 +150,7 @@ func (h *AdminHandler) handlePutDVR(w http.ResponseWriter, r *http.Request) {
 		writeDVRError(w, err, "update dvr config")
 		return
 	}
-	updatedResponse := redactDVRConfigStateForAPI(updated)
+	updatedResponse := h.toDVRConfigStateResponse(updated)
 
 	if h.dvrScheduler != nil {
 		if scheduleErr := h.dvrScheduler.UpdateJobSchedule(
@@ -191,7 +209,19 @@ func (h *AdminHandler) restoreDVRConfig(ctx context.Context, instance dvr.Instan
 }
 
 func (h *AdminHandler) handleTestDVR(w http.ResponseWriter, r *http.Request) {
-	result, err := h.dvr.TestConnection(r.Context())
+	req := dvr.TestRequest{}
+	if err := h.decodeOptionalJSON(w, r, &req); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	if provider := strings.TrimSpace(r.URL.Query().Get("provider")); provider != "" {
+		req.Provider = dvr.ProviderType(provider)
+	}
+	if strings.TrimSpace(string(req.Provider)) == "" {
+		req.AllProviders = true
+	}
+
+	result, err := h.dvr.TestConnection(r.Context(), req)
 	if err != nil {
 		writeDVRError(w, err, "test dvr connection")
 		return
@@ -200,7 +230,11 @@ func (h *AdminHandler) handleTestDVR(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AdminHandler) handleDVRLineups(w http.ResponseWriter, r *http.Request) {
-	refresh := parseBoolQuery(r.URL.Query().Get("refresh"))
+	refresh, err := parseOptionalBoolQueryParam(r, "refresh", false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	lineups, err := h.dvr.ListLineups(r.Context(), refresh)
 	if err != nil {
 		writeDVRError(w, err, "list dvr lineups")
@@ -226,6 +260,12 @@ func (h *AdminHandler) handleDVRSync(w http.ResponseWriter, r *http.Request) {
 		"include_dynamic", req.IncludeDynamic,
 		"timeout", timeout.String(),
 	)
+
+	if !h.beginDetachedDVRWork() {
+		http.Error(w, "admin handler is shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	defer h.endDetachedDVRWork()
 
 	ctx, cancel := h.detachedDVRContext(r.Context())
 	defer cancel()
@@ -325,6 +365,12 @@ func (h *AdminHandler) handleDVRReverseSync(w http.ResponseWriter, r *http.Reque
 		"timeout", timeout.String(),
 	)
 
+	if !h.beginDetachedDVRWork() {
+		http.Error(w, "admin handler is shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	defer h.endDetachedDVRWork()
+
 	ctx, cancel := h.detachedDVRContext(r.Context())
 	defer cancel()
 
@@ -370,6 +416,12 @@ func (h *AdminHandler) handleChannelDVRReverseSync(w http.ResponseWriter, r *htt
 		"timeout", timeout.String(),
 	)
 
+	if !h.beginDetachedDVRWork() {
+		http.Error(w, "admin handler is shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	defer h.endDetachedDVRWork()
+
 	ctx, cancel := h.detachedDVRContext(r.Context())
 	defer cancel()
 
@@ -394,8 +446,16 @@ func (h *AdminHandler) handleChannelDVRReverseSync(w http.ResponseWriter, r *htt
 }
 
 func (h *AdminHandler) handleListChannelDVRMappings(w http.ResponseWriter, r *http.Request) {
-	enabledOnly := parseBoolQuery(r.URL.Query().Get("enabled_only"))
-	includeDynamic := parseBoolQuery(r.URL.Query().Get("include_dynamic"))
+	enabledOnly, err := parseOptionalBoolQueryParam(r, "enabled_only", false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	includeDynamic, err := parseOptionalBoolQueryParam(r, "include_dynamic", false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	limit, offset, err := parsePaginationQuery(
 		r,
 		defaultDVRChannelMappingsListLimit,
@@ -494,16 +554,6 @@ func writeDVRError(w http.ResponseWriter, err error, action string) {
 		return
 	}
 	http.Error(w, fmt.Sprintf("%s: %v", action, err), http.StatusInternalServerError)
-}
-
-func parseBoolQuery(value string) bool {
-	value = strings.TrimSpace(strings.ToLower(value))
-	switch value {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
 }
 
 func redactDVRConfigStateForAPI(state dvr.ConfigState) dvr.ConfigState {

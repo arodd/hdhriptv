@@ -474,9 +474,14 @@ func closeWithTimeoutMaybeLogSuppression() {
 	suppressedDuplicate := atomic.LoadUint64(&closeWithTimeoutSuppressedDuplicate)
 	suppressedBudget := atomic.LoadUint64(&closeWithTimeoutSuppressedBudget)
 	stats := closeWithTimeoutStatsSnapshot()
-	slog.Warn(
+	reason := closeWithTimeoutSuppressionReason(suppressedDuplicate, suppressedBudget)
+	logFn := slog.Warn
+	if reason == "duplicate" {
+		logFn = slog.Info
+	}
+	logFn(
 		"closeWithTimeout suppression observed",
-		"reason", closeWithTimeoutSuppressionReason(suppressedDuplicate, suppressedBudget),
+		"reason", reason,
 		"close_worker_budget", closeWithTimeoutWorkerBudget,
 		"close_retry_queue_budget", closeWithTimeoutRetryQueueCap,
 		"close_started", stats.Started,
@@ -1251,7 +1256,7 @@ func startDirectWithContexts(
 			attemptCancel()
 		}()
 
-		preview := strings.TrimSpace(string(previewBytes))
+		preview := sanitizeFFmpegStderrForError(string(previewBytes))
 		msg := fmt.Sprintf("upstream returned status %d", resp.StatusCode)
 		if preview != "" {
 			msg += ": " + preview
@@ -1383,11 +1388,13 @@ type ffmpegStartupOptions struct {
 }
 
 type ffmpegSourceStderrLogContext struct {
-	channelID   int64
-	guideNumber string
-	sourceID    int64
-	sourceURL   string
-	tunerID     int
+	sessionID        uint64
+	channelID        int64
+	guideNumber      string
+	sourceID         int64
+	sourceURL        string
+	tunerID          int
+	startupAttemptID uint64
 }
 
 type ffmpegSourceStderrLoggingOptions struct {
@@ -1842,12 +1849,12 @@ func startupFailureReason(err error) string {
 			// Keep explicit direct-source reasons (which can include response previews),
 			// but prefer extracted HTTP status details for wrapped ffmpeg startup errors.
 			if statusReason := upstreamStatusFailureReason(reason); statusReason != "" {
-				return reason
+				return sanitizeFFmpegStderrForError(reason)
 			}
 			if statusReason := upstreamStatusFailureReason(err.Error()); statusReason != "" {
 				return statusReason
 			}
-			return reason
+			return sanitizeFFmpegStderrForError(reason)
 		}
 		if statusReason := upstreamStatusFailureReason(err.Error()); statusReason != "" {
 			return statusReason
@@ -1862,7 +1869,7 @@ func startupFailureReason(err error) string {
 	if msg == "" {
 		return "startup failed"
 	}
-	return msg
+	return sanitizeFFmpegStderrForError(msg)
 }
 
 func upstreamStatusFailureReason(msg string) string {
@@ -1986,6 +1993,49 @@ func closeWithTimeout(c io.Closer, timeout time.Duration) {
 		return
 	default:
 		return
+	}
+}
+
+func closeWithTimeoutWait(c io.Closer, timeout time.Duration) error {
+	if c == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = boundedCloseTimeout
+	}
+
+	switch result := closeWithTimeoutStartWorker(c); result {
+	case closeWithTimeoutStartSuccess:
+		// continue below
+	case closeWithTimeoutStartSuppressedDuplicate:
+		return fmt.Errorf("timed out waiting for close: bounded close worker suppressed (duplicate close in-flight)")
+	case closeWithTimeoutStartSuppressedBudget:
+		closeWithTimeoutQueueRetry(c, timeout)
+		return fmt.Errorf("timed out waiting for close: bounded close worker suppressed (queued retry)")
+	default:
+		return fmt.Errorf("timed out waiting for close: bounded close worker suppressed")
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Close()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case err := <-done:
+		closeWithTimeoutFinishWorker(c)
+		return err
+	case <-timer.C:
+		closeWithTimeoutRecordTimedOut()
+		timeoutErr := fmt.Errorf("timed out waiting for close after %s", timeout)
+		go func() {
+			<-done
+			closeWithTimeoutRecordLateCompletion()
+			closeWithTimeoutFinishWorker(c)
+		}()
+		return timeoutErr
 	}
 }
 
@@ -2971,12 +3021,24 @@ func waitFFmpeg(cmd *exec.Cmd, stderr *boundedTailBuffer, flushers ...ffmpegLine
 
 	msg := ""
 	if stderr != nil {
-		msg = strings.TrimSpace(string(stderr.Bytes()))
+		msg = sanitizeFFmpegStderrForError(string(stderr.Bytes()))
 	}
 	if msg != "" {
 		return fmt.Errorf("%w: %s", err, msg)
 	}
 	return err
+}
+
+func sanitizeFFmpegStderrForError(stderr string) string {
+	stderr = strings.TrimSpace(stderr)
+	if stderr == "" {
+		return ""
+	}
+	lines := strings.Split(stderr, "\n")
+	for i := range lines {
+		lines[i] = sanitizeFFmpegStderrLineForLog(lines[i])
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
 func ffmpegReadrateInitialBurstUnsupported(err error) bool {
@@ -3244,6 +3306,9 @@ func (l *ffmpegStderrLineLogger) logLines(lines []ffmpegStderrLoggedLine) {
 			"ffmpeg_stderr_line_truncated", line.truncated,
 			"ffmpeg_stderr_logged_at", line.loggedAt,
 		)
+		if l.context.sessionID > 0 {
+			attrs = append(attrs, "session_id", l.context.sessionID)
+		}
 		if l.context.channelID > 0 {
 			attrs = append(attrs, "channel_id", l.context.channelID)
 		}
@@ -3252,6 +3317,9 @@ func (l *ffmpegStderrLineLogger) logLines(lines []ffmpegStderrLoggedLine) {
 		}
 		if l.context.sourceID > 0 {
 			attrs = append(attrs, "source_id", l.context.sourceID)
+		}
+		if l.context.startupAttemptID > 0 {
+			attrs = append(attrs, "source_startup_attempt_id", l.context.startupAttemptID)
 		}
 		if sourceURL := strings.TrimSpace(l.context.sourceURL); sourceURL != "" {
 			attrs = append(attrs, "source_url", sourceURL)

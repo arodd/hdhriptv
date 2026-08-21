@@ -84,6 +84,7 @@ type sourceScopedDynamicChannelBlocksCapability interface {
 type catalogChannelResponse struct {
 	channels.Channel
 	SearchWarning *sqlite.CatalogSearchWarning `json:"search_warning,omitempty"`
+	DynamicSync   *asyncWorkerStatusResponse   `json:"dynamic_sync,omitempty"`
 }
 
 // ChannelsService captures channel/source operations needed by admin routes.
@@ -93,7 +94,7 @@ type ChannelsService interface {
 	List(ctx context.Context) ([]channels.Channel, error)
 	ListPaged(ctx context.Context, limit, offset int) ([]channels.Channel, int, error)
 	Reorder(ctx context.Context, channelIDs []int64) error
-	Update(ctx context.Context, channelID int64, guideName *string, enabled *bool, dynamicRule *channels.DynamicSourceRule) (channels.Channel, error)
+	Update(ctx context.Context, channelID int64, guideName *string, enabled *bool, dynamicRule *channels.DynamicSourceRule, qualityFloor *channels.QualityFloor) (channels.Channel, error)
 	SyncDynamicSources(ctx context.Context, channelID int64, matchedItemKeys []string) (channels.DynamicSourceSyncResult, error)
 	ListDynamicChannelQueries(ctx context.Context) ([]channels.DynamicChannelQuery, error)
 	ListDynamicChannelQueriesPaged(ctx context.Context, limit, offset int) ([]channels.DynamicChannelQuery, int, error)
@@ -145,7 +146,7 @@ type PlaylistSourceRuntime interface {
 type DVRService interface {
 	GetState(ctx context.Context) (dvr.ConfigState, error)
 	UpdateConfig(ctx context.Context, instance dvr.InstanceConfig) (dvr.ConfigState, error)
-	TestConnection(ctx context.Context) (dvr.TestResult, error)
+	TestConnection(ctx context.Context, req dvr.TestRequest) (dvr.TestResult, error)
 	ListLineups(ctx context.Context, refresh bool) ([]dvr.DVRLineup, error)
 	Sync(ctx context.Context, req dvr.SyncRequest) (dvr.SyncResult, error)
 	ReverseSync(ctx context.Context, req dvr.ReverseSyncRequest) (dvr.ReverseSyncResult, error)
@@ -204,6 +205,7 @@ type AdminHandler struct {
 	dvrLineupReloadTimeout              time.Duration
 	dvrLineupReloadDebounce             time.Duration
 	dvrLineupReloadMaxWait              time.Duration
+	dvrDetachedMu                       sync.Mutex
 
 	closeOnce sync.Once
 	closeCh   chan struct{} // closed on Close() to signal background workers
@@ -348,6 +350,8 @@ func (h *AdminHandler) Close() {
 	h.dvrLineupReloadState.coalescedCount = 0
 	h.dvrLineupReloadState.reasonCounts = nil
 	h.dvrLineupReloadMu.Unlock()
+	h.dvrDetachedMu.Lock()
+	h.dvrDetachedMu.Unlock()
 	h.resolveClientHostCacheMu.Lock()
 	h.resolveClientHostCache = nil
 	h.resolveClientHostCacheLastSweep = time.Time{}
@@ -372,6 +376,50 @@ func (h *AdminHandler) workerContext() (context.Context, context.CancelFunc) {
 		}
 	}()
 	return ctx, cancel
+}
+
+func (h *AdminHandler) detachedCloseAwareContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	base := context.WithoutCancel(parent)
+	ctx, cancel := context.WithCancel(base)
+	go func() {
+		select {
+		case <-h.closeCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	if timeout <= 0 {
+		return ctx, cancel
+	}
+	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, timeout)
+	return timeoutCtx, func() {
+		timeoutCancel()
+		cancel()
+	}
+}
+
+func (h *AdminHandler) beginDetachedDVRWork() bool {
+	if h == nil {
+		return false
+	}
+	h.dvrDetachedMu.Lock()
+	defer h.dvrDetachedMu.Unlock()
+
+	select {
+	case <-h.closeCh:
+		return false
+	default:
+	}
+
+	h.workerWg.Add(1)
+	return true
+}
+
+func (h *AdminHandler) endDetachedDVRWork() {
+	if h == nil {
+		return
+	}
+	h.workerWg.Done()
 }
 
 func (h *AdminHandler) RegisterRoutes(mux *http.ServeMux, adminAuth string) {
@@ -475,11 +523,11 @@ func (h *AdminHandler) dvrSyncRequestTimeout() time.Duration {
 
 func (h *AdminHandler) detachedDVRContext(parent context.Context) (context.Context, context.CancelFunc) {
 	timeout := h.dvrSyncRequestTimeout()
-	return context.WithTimeout(context.WithoutCancel(parent), timeout)
+	return h.detachedCloseAwareContext(parent, timeout)
 }
 
 func (h *AdminHandler) detachedDVRMutationContext(parent context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(parent), defaultDVRMutationTimeout)
+	return h.detachedCloseAwareContext(parent, defaultDVRMutationTimeout)
 }
 
 func (h *AdminHandler) detachedAutomationMutationContext(parent context.Context) (context.Context, context.CancelFunc) {

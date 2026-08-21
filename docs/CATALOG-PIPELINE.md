@@ -7,9 +7,9 @@ data pipeline: parsing (`internal/m3u`), playlist management
 Source files:
 
 - `internal/m3u/parser.go` — M3U format parser and key generation
-- `internal/playlist/types.go` — shared types (`Item`, `ItemStream`, `Group`, `Query`)
+- `internal/playlist/types.go` — shared types (`Item`, `Group`, `Query`)
 - `internal/playlist/manager.go` — HTTP fetch + parse wrapper
-- `internal/playlist/refresh.go` — fetch + persist orchestrator with streaming support
+- `internal/playlist/refresh.go` — source-scoped batch fetch + persist orchestrator
 - `internal/reconcile/reconcile.go` — channel source reconciliation engine
 - `internal/store/sqlite/playlist_sources.go` — playlist source CRUD and persistence
 
@@ -26,8 +26,8 @@ Source files:
                       │          │          │
                       v          v          v
               ┌────────────────────────────────────────┐
-              │   Sequential Per-Source Fetch Loop      │
-              │   (order_index order, enabled only)     │
+              │   Bounded Per-Source Fetch Workers      │
+              │   (sequential by default)               │
               └───────────────────┬────────────────────┘
                                   │ for each source:
                                   v
@@ -55,7 +55,7 @@ Source files:
                                   v
                     ┌────────────────────────────┐
                     │  playlist.Refresher         │
-                    │  (streaming or batch        │
+                    │  (buffer, namespace, then   │
                     │   source-scoped upsert)     │
                     └─────────────┬──────────────┘
                                   │ catalog rows in SQLite
@@ -180,7 +180,10 @@ Before hashing, stream URLs are normalized by `normalizedURLForKey`:
 1. Parse the URL. If the URL has a valid scheme and host, remove fragment
    data.
 2. Parse query parameters and drop volatile auth/session keys (for example:
-   `token`, `auth*`, `sig*`, `session*`, `expires*`).
+   `token`, `auth_token`, `authorization`, `hdnts`, `hmssign`,
+   `wmsauthsign`, plus delimiter/camel-case tokenized variants containing
+   `sig`, `session`, `expires`, `auth`, or `jwt`), while preserving stable
+   non-secret keys such as `author`, `authority`, and `authorization_type`.
 3. Keep non-volatile query parameters, sorted deterministically by key/value.
 4. Reconstruct as `scheme://host/path` (plus normalized query when retained).
 5. If unparseable, fall back to the whitespace-trimmed raw value.
@@ -196,10 +199,12 @@ same-source `item_key` collapse for distinct variants.
 | `Parse`     | `(io.Reader) -> ([]Item, error)`                     | Collects all items in memory |
 | `ParseEach` | `(io.Reader, func(Item) error) -> (int, error)`      | Emits items incrementally |
 
-`Parse` is implemented in terms of `ParseEach`. The streaming API keeps
-memory usage bounded regardless of playlist size — only one `Item` is live
-at a time. The `Attrs` map is defensively cloned via `cloneItem` before
-emission to prevent mutation of shared state between callback invocations.
+`Parse` is implemented in terms of `ParseEach`. The streaming parser API keeps
+parser-only memory bounded — only one `Item` is live at a time. Production
+source refresh deliberately collects those items before persistence so
+database latency cannot consume the HTTP response-body timeout. The `Attrs`
+map is defensively cloned via `cloneItem` before emission to prevent mutation
+of shared state between callback invocations.
 
 ## Playlist Management (`internal/playlist`)
 
@@ -219,14 +224,8 @@ fields:
 | `TVGLogo`     | `string`          | Logo URL                                 |
 | `Attrs`       | `map[string]string` | Full M3U attribute map                 |
 | `FirstSeenAt` | `int64`           | Unix nanos when first appeared           |
-| `LastSeenAt`  | `int64`           | Unix nanos of most recent refresh        |
+| `LastSeenAt`  | `int64`           | Unix nanos of the most recent insert, reactivation, or material change |
 | `Active`      | `bool`            | Present in latest refresh                |
-
-`ItemStream` is a callback-based streaming type:
-
-```go
-type ItemStream func(yield func(Item) error) error
-```
 
 `Query` controls catalog filtering and pagination with group, search,
 regex, limit, and offset fields.
@@ -237,6 +236,10 @@ regex, limit, and offset fields.
 operation. Configuration:
 
 - HTTP client with a default 30-second timeout.
+- Construction requires an explicit positive response limit; production passes
+  the configured 64 MiB default. Configure
+  `--playlist-max-response-bytes` / `PLAYLIST_MAX_RESPONSE_BYTES` for a
+  different ceiling below the `int64` `limit+1` sentinel maximum.
 - URL is validated (non-empty, whitespace-trimmed).
 - Response status must be 2xx; non-success status codes cause an
   immediate error.
@@ -248,42 +251,48 @@ errors from parse errors.
 
 ### Refresher
 
-`playlist.Refresher` coordinates the full fetch-parse-persist cycle
-with a mutex-based single-refresh lock to prevent concurrent refresh
-operations.
+`playlist.Refresher.RefreshForSource` is the production fetch-parse-persist
+path. It always uses an explicit batch boundary:
 
-#### Streaming vs Batch Mode Detection
+1. Fetch and fully parse the capped HTTP response into `[]playlist.Item`.
+2. Finish and close the HTTP body-read window.
+3. Namespace item keys for the playlist source.
+4. Persist the complete source batch in one SQLite transaction.
 
-The refresher auto-detects the optimal pipeline at runtime:
+This ordering is intentional. A slow SQLite upsert cannot consume the HTTP
+client's response-body timeout or turn a completed provider download into a
+mid-body timeout. The former coupled streaming refresh API was removed because
+it had no production callers and could reintroduce that failure mode.
 
-```
-if fetcher implements StreamingFetcher
-   AND store implements StreamingCatalogStore:
-     → streaming pipeline (bounded memory)
-else:
-     → batch pipeline (all items in memory)
-```
+The production memory profile is O(n) parsed items for each active source
+refresh. `PLAYLIST_MAX_RESPONSE_BYTES` bounds wire bytes, not Go object
+expansion: item strings, attribute maps, and slice capacity can exceed the
+response size. With source concurrency `c`, peak ingest memory is roughly the
+sum of up to `c` concurrently buffered item graphs, in addition to normal
+runtime memory. Keep `PLAYLIST_SYNC_SOURCE_CONCURRENCY=1` for the smallest peak;
+raise it only when the host has enough memory for multiple capped playlists.
 
-**Streaming pipeline**: Items flow from HTTP response through the M3U
-parser directly into the catalog store's streaming upsert within a single
-database transaction. Memory usage is O(1) per item regardless of playlist
-size.
-
-**Batch pipeline**: All items are collected into a slice, then persisted
-in one call. Memory usage is O(n) where n is the number of playlist
-entries. This path exists for backward compatibility with store
-implementations that do not support streaming upsert.
-
-#### Refresh-Mark Semantics
+#### Refresh Seen-Set Semantics
 
 Each refresh cycle generates a `refreshMark` timestamp (`time.Now().UnixNano()`).
-During upsert, every matched item's `last_seen_at` is set to this mark and
-`active` is set to `1`. After all items are upserted, the store runs a
-**source-scoped** deactivation query:
+During upsert, matched item keys are recorded in 256-key multi-row batches in a
+transaction-local temporary seen table. New, reactivated, or materially
+changed rows are written to `playlist_items`, with `last_seen_at` set to the
+current refresh mark and `active` set to `1`. Unchanged active rows are not
+rewritten just to advance `last_seen_at`; this avoids turning a stable hourly
+playlist sync into a full database rewrite. After all items are processed, the
+store runs a **source-scoped** deactivation query against the temporary seen
+set:
 
 ```sql
 UPDATE playlist_items SET active = 0
-WHERE playlist_source_id = ? AND last_seen_at <> ? AND active <> 0
+WHERE playlist_source_id = ?
+  AND active <> 0
+  AND NOT EXISTS (
+    SELECT 1
+    FROM playlist_refresh_seen seen
+    WHERE seen.item_key = playlist_items.item_key
+  )
 ```
 
 This deactivates only items belonging to the current source that were not

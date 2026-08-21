@@ -1,5 +1,30 @@
 # Development
 
+## Local Multi-Architecture Container Release
+
+The generic target builds and pushes amd64/arm64 images:
+
+```bash
+make release-local \
+  REGISTRY_IMAGE=registry.example.com/org/hdhriptv \
+  IMAGE_TAG=v1.2.3
+```
+
+`REGISTRY_IMAGE` is required and the generic target leaves tag policy to the
+caller.
+
+Private deployments can enable `make release-local-internal` without checking
+registry coordinates into the repository:
+
+1. Copy `Makefile.local.example` to `Makefile.local`.
+2. Set `INTERNAL_REGISTRY_IMAGE` in that ignored file.
+3. Commit the tracked worktree, then run `make release-local-internal`.
+
+The internal shortcut rejects dirty tracked trees and defaults to
+`INTERNAL_IMAGE_TAG=git-<12-character commit>`, avoiding a floating `latest`
+deployment reference. Override the tag explicitly when a different immutable
+release tag is required.
+
 ## GitHub Mirror Publish Workflow
 
 `make publish-github` squashes the current internal `main` tree into a single
@@ -63,6 +88,7 @@ Additional variables (with defaults from `Makefile`):
 | `RELEASE_DIST_DIR` | `dist` | Output directory for release binaries/checksums. |
 | `GITHUB_RELEASE_REPO` | empty | Optional override for GitHub repo in `owner/repo` format (auto-derived from `PUBLIC_REPO_URL` when empty). |
 | `RELEASE_IMAGE` | `arodd/hdhriptv` | Container image repository pushed by the release workflow (`<repo>:<RELEASE_TAG>` and `<repo>:latest`). |
+| `BINFMT_IMAGE` | `tonistiigi/binfmt:qemu-v10.0.4` | Pinned `binfmt` helper image used for multi-arch bootstrap. Both `make release-local` and `make release-github-sync-tag` reject floating refs such as `:latest`. |
 | `BUILDX_BUILDER` | `hdhriptv-multiarch` | Docker Buildx builder name used for multi-arch image publishing. |
 | `PUBLISH_GITHUB_COMMIT_MESSAGE` | empty | Optional override for the mirror squash commit message. If empty, release workflow defaults to `public(<SYNC_BRANCH>): release <RELEASE_TAG>`. |
 

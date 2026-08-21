@@ -68,16 +68,23 @@ type Config struct {
 	BufferTSAlign188           bool
 
 	StallDetect               time.Duration
+	StallFailoverGrace        time.Duration
 	StallHardDeadline         time.Duration
 	StallPolicy               string
 	StallMaxFailoversPerStall int
 	CycleFailureMinHealth     time.Duration
+	SourceProfileFreshness    time.Duration
 
 	RecoveryFillerEnabled     bool
 	RecoveryFillerMode        string
+	RecoveryFillerGraceMode   string
 	RecoveryFillerInterval    time.Duration
 	RecoveryFillerText        string
 	RecoveryFillerEnableAudio bool
+
+	QualityFloorMinBitrateBPS int64
+	QualityFloorMinResolution int
+	QualityFloorMinFPS        float64
 
 	SubscriberJoinLagBytes     int
 	SubscriberSlowClientPolicy string
@@ -238,15 +245,21 @@ func NewHandler(cfg Config, tuners tunerUsage, channelsProvider ChannelsProvider
 		BufferPublishFlushInterval:           cfg.BufferPublishFlushInterval,
 		BufferTSAlign188:                     cfg.BufferTSAlign188,
 		StallDetect:                          cfg.StallDetect,
+		StallFailoverGrace:                   cfg.StallFailoverGrace,
 		StallHardDeadline:                    cfg.StallHardDeadline,
 		StallPolicy:                          cfg.StallPolicy,
 		StallMaxFailoversPerStall:            cfg.StallMaxFailoversPerStall,
 		CycleFailureMinHealth:                cfg.CycleFailureMinHealth,
+		SourceProfileFreshness:               cfg.SourceProfileFreshness,
 		RecoveryFillerEnabled:                cfg.RecoveryFillerEnabled,
 		RecoveryFillerMode:                   cfg.RecoveryFillerMode,
+		RecoveryFillerGraceMode:              cfg.RecoveryFillerGraceMode,
 		RecoveryFillerInterval:               cfg.RecoveryFillerInterval,
 		RecoveryFillerText:                   cfg.RecoveryFillerText,
 		RecoveryFillerEnableAudio:            cfg.RecoveryFillerEnableAudio,
+		QualityFloorMinBitrateBPS:            cfg.QualityFloorMinBitrateBPS,
+		QualityFloorMinResolution:            cfg.QualityFloorMinResolution,
+		QualityFloorMinFPS:                   cfg.QualityFloorMinFPS,
 		SubscriberJoinLagBytes:               cfg.SubscriberJoinLagBytes,
 		SubscriberSlowClientPolicy:           cfg.SubscriberSlowClientPolicy,
 		SubscriberMaxBlockedWrite:            cfg.SubscriberMaxBlockedWrite,
@@ -421,10 +434,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now().UTC()
 	h.logger.Info(
 		"stream subscriber started",
+		"session_id", stats.SessionID,
 		"channel_id", channel.ChannelID,
 		"guide_number", channel.GuideNumber,
 		"guide_name", channel.GuideName,
 		"source_id", stats.SourceID,
+		"source_selection_generation", stats.SourceSelectionGeneration,
 		"producer", stats.Producer,
 		"tuner_id", stats.TunerID,
 		"subscriber_id", subscriberID,
@@ -449,6 +464,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		h.logger.Info(
 			"stream subscriber ended",
+			"session_id", stats.SessionID,
 			"channel_id", channel.ChannelID,
 			"guide_number", channel.GuideNumber,
 			"source_id", stats.SourceID,
@@ -462,6 +478,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		h.logger.Info(
 			"stream subscriber canceled",
+			"session_id", stats.SessionID,
 			"channel_id", channel.ChannelID,
 			"guide_number", channel.GuideNumber,
 			"source_id", stats.SourceID,
@@ -474,6 +491,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if errors.Is(err, ErrSlowClientLagged) {
 		fields := []any{
+			"session_id", stats.SessionID,
 			"channel_id", channel.ChannelID,
 			"guide_number", channel.GuideNumber,
 			"source_id", stats.SourceID,
@@ -498,6 +516,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	h.logger.Warn(
 		"stream subscriber ended with error",
+		"session_id", stats.SessionID,
 		"channel_id", channel.ChannelID,
 		"guide_number", channel.GuideNumber,
 		"source_id", stats.SourceID,

@@ -1,5 +1,9 @@
+-include Makefile.local
+
 IMAGE_TAG ?= latest
 REGISTRY_IMAGE ?=
+INTERNAL_REGISTRY_IMAGE ?=
+INTERNAL_IMAGE_TAG ?= git-$(shell git rev-parse --short=12 HEAD 2>/dev/null)
 BUILDX_BUILDER ?= hdhriptv-multiarch
 INTERNAL_REMOTE ?= origin
 INTERNAL_REPO_URL ?= git@gitlab.lan:arodd/hdhriptv.git
@@ -16,9 +20,11 @@ RELEASE_NOTES_FILE ?=
 RELEASE_DIST_DIR ?= dist
 GITHUB_RELEASE_REPO ?=
 RELEASE_IMAGE ?= arodd/hdhriptv
+# Pinned helper image for multi-arch binfmt bootstrap. Must use an explicit
+# version tag or digest; floating tags such as :latest are rejected.
 BINFMT_IMAGE ?= tonistiigi/binfmt:qemu-v10.0.4
 
-.PHONY: production-build release-local docs-check publish-github release-github-sync-tag
+.PHONY: production-build release-local release-local-internal docs-check publish-github release-github-sync-tag
 
 production-build:
 	BUILD_LDFLAGS="$$(./scripts/build/ldflags.sh)"; \
@@ -28,6 +34,7 @@ production-build:
 
 release-local:
 	test -n "$(REGISTRY_IMAGE)" || (echo "REGISTRY_IMAGE is required (example: registry.example.com/org/hdhriptv)" && exit 1)
+	./scripts/release/check-pinned-image-ref.sh "$(BINFMT_IMAGE)"
 	go mod download
 	mkdir -p dist
 	BUILD_LDFLAGS="$$(./scripts/build/ldflags.sh)"; \
@@ -36,11 +43,17 @@ release-local:
 	test -f dist/hdhriptv-linux-amd64
 	test -f dist/hdhriptv-linux-arm64
 	docker version
-	docker run --privileged --rm tonistiigi/binfmt --install arm64,amd64
+	docker run --privileged --rm "$(BINFMT_IMAGE)" --install arm64,amd64
 	docker buildx inspect "$(BUILDX_BUILDER)" >/dev/null 2>&1 || docker buildx create --name "$(BUILDX_BUILDER)" --driver docker-container
 	docker buildx use "$(BUILDX_BUILDER)"
 	docker buildx inspect --bootstrap
 	docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --tag "$(REGISTRY_IMAGE):$(IMAGE_TAG)" --push .
+
+release-local-internal:
+	test -n "$(INTERNAL_REGISTRY_IMAGE)" || (echo "INTERNAL_REGISTRY_IMAGE is required (set it in ignored Makefile.local or on the command line)" && exit 1)
+	test "$(INTERNAL_IMAGE_TAG)" != "git-" || (echo "INTERNAL_IMAGE_TAG could not be derived; set it explicitly" && exit 1)
+	test -z "$$(git status --porcelain --untracked-files=no)" || (echo "release-local-internal requires a clean tracked worktree for its commit-derived image tag" && exit 1)
+	$(MAKE) release-local REGISTRY_IMAGE="$(INTERNAL_REGISTRY_IMAGE)" IMAGE_TAG="$(INTERNAL_IMAGE_TAG)"
 
 docs-check:
 	./scripts/docs/check-open-todo-links.sh

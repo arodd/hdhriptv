@@ -156,7 +156,7 @@ func (s *Store) UpdateRunProgress(ctx context.Context, runID int64, progressCur,
 	return nil
 }
 
-func (s *Store) FinishRun(ctx context.Context, runID int64, status, errText, summary string, finishedAt int64) error {
+func (s *Store) FinishRun(ctx context.Context, runID int64, status, errText, summary string, progressCur, progressMax int, finishedAt int64) error {
 	if runID <= 0 {
 		return fmt.Errorf("run_id must be greater than zero")
 	}
@@ -166,6 +166,15 @@ func (s *Store) FinishRun(ctx context.Context, runID int64, status, errText, sum
 	case jobs.StatusSuccess, jobs.StatusError, jobs.StatusCanceled:
 	default:
 		return fmt.Errorf("invalid run status: %q", status)
+	}
+	if progressCur < 0 {
+		return fmt.Errorf("progress_cur must be non-negative")
+	}
+	if progressMax < 0 {
+		return fmt.Errorf("progress_max must be non-negative")
+	}
+	if progressMax > 0 && progressCur > progressMax {
+		return fmt.Errorf("progress_cur cannot exceed progress_max")
 	}
 
 	if finishedAt <= 0 {
@@ -179,12 +188,16 @@ func (s *Store) FinishRun(ctx context.Context, runID int64, status, errText, sum
 		 SET status = ?,
 		     finished_at = ?,
 		     error = ?,
-		     summary = ?
+		     summary = ?,
+		     progress_cur = ?,
+		     progress_max = ?
 		 WHERE run_id = ?`,
 		status,
 		finishedAt,
 		strings.TrimSpace(errText),
 		strings.TrimSpace(summary),
+		progressCur,
+		progressMax,
 		runID,
 	)
 	s.endSQLiteIOERRTrace(finishTrace, err)

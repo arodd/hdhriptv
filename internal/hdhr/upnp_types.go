@@ -21,8 +21,6 @@ const (
 	UPnPContentDirectorySCPDPath    = "/upnp/scpd/content-directory.xml"
 	UPnPConnectionControlPath       = "/upnp/control/connection-manager"
 	UPnPContentDirectoryControlPath = "/upnp/control/content-directory"
-	UPnPConnectionEventPath         = "/upnp/event/connection-manager"
-	UPnPContentDirectoryEventPath   = "/upnp/event/content-directory"
 )
 
 type UPnPRootDescription struct {
@@ -55,5 +53,5 @@ type UPnPServiceDescription struct {
 	ServiceID   string `xml:"serviceId"`
 	SCPDURL     string `xml:"SCPDURL"`
 	ControlURL  string `xml:"controlURL"`
-	EventSubURL string `xml:"eventSubURL"`
+	EventSubURL string `xml:"eventSubURL,omitempty"`
 }

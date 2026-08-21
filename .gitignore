@@ -22,9 +22,16 @@ coverage.txt
 *.db
 *.db-journal
 *.log
+Makefile.local
+
+# Local scratch artifacts
+.tmp/
 
 # OS files
 .DS_Store
 
 #TS sample for testing
 sample_1280x720_surfing_with_audio.ts
+
+#Nomad files
+.nomad-agent.local.json

@@ -4,12 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/arodd/hdhriptv/internal/channels"
+	"github.com/arodd/hdhriptv/internal/urlcanon"
 )
 
 type dynamicQueryRow struct {
@@ -22,6 +22,7 @@ type dynamicQueryRow struct {
 	SearchRegex    bool
 	NextSlotCursor int
 	OrderIndex     int
+	QualityFloor   *channels.QualityFloor
 }
 
 type dynamicMatchRow struct {
@@ -40,6 +41,7 @@ type generatedChannelRow struct {
 	GuideName      string
 	ChannelKey     string
 	OrderIndex     int
+	QualityFloor   *channels.QualityFloor
 }
 
 const maxCatalogFilterItemKeyBatch = 900
@@ -193,7 +195,10 @@ func listDynamicQueryRowsTx(ctx context.Context, tx *sql.Tx) ([]dynamicQueryRow,
 			COALESCE(search_query, ''),
 			COALESCE(search_regex, 0),
 			COALESCE(next_slot_cursor, 0),
-			order_index
+			order_index,
+			quality_min_bitrate_bps,
+			quality_min_resolution,
+			quality_min_fps
 		FROM dynamic_channel_queries
 		ORDER BY order_index ASC, query_id ASC`,
 	)
@@ -210,6 +215,9 @@ func listDynamicQueryRowsTx(ctx context.Context, tx *sql.Tx) ([]dynamicQueryRow,
 			searchRegexInt int
 			groupNamesJSON string
 			sourceIDsJSON  string
+			minBitrateBPS  sql.NullInt64
+			minResolution  sql.NullInt64
+			minFPS         sql.NullFloat64
 		)
 		if err := rows.Scan(
 			&row.QueryID,
@@ -221,6 +229,9 @@ func listDynamicQueryRowsTx(ctx context.Context, tx *sql.Tx) ([]dynamicQueryRow,
 			&searchRegexInt,
 			&row.NextSlotCursor,
 			&row.OrderIndex,
+			&minBitrateBPS,
+			&minResolution,
+			&minFPS,
 		); err != nil {
 			return nil, fmt.Errorf("scan dynamic channel query row: %w", err)
 		}
@@ -230,6 +241,7 @@ func listDynamicQueryRowsTx(ctx context.Context, tx *sql.Tx) ([]dynamicQueryRow,
 		row.SourceIDs = normalizeStoredSourceIDs(sourceIDsJSON)
 		row.SearchQuery = strings.TrimSpace(row.SearchQuery)
 		row.NextSlotCursor = normalizeDynamicSlotCursor(row.NextSlotCursor)
+		row.QualityFloor = qualityFloorFromNulls(minBitrateBPS, minResolution, minFPS)
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
@@ -285,22 +297,24 @@ func syncOneDynamicQueryBlockTx(ctx context.Context, tx *sql.Tx, query dynamicQu
 	}
 
 	const queryPageSize = 256
-	offset := 0
+	afterName := ""
+	afterItemKey := ""
 	matchedExistingByChannelID := make(map[int64]retainedGeneratedRow, len(existingRows))
 	newCandidates := make([]matchWithIdentity, 0, channels.DynamicGuideBlockMaxLen)
 	newSeenIdentities := make(map[string]struct{}, channels.DynamicGuideBlockMaxLen)
 
 	for {
-		page, err := listDynamicQueryMatchesPageTx(ctx, tx, spec, queryPageSize, offset)
+		page, err := listDynamicQueryMatchesPageTx(ctx, tx, spec, queryPageSize, afterName, afterItemKey)
 		if err != nil {
 			return channels.DynamicChannelSyncResult{}, query.NextSlotCursor, err
 		}
 		if len(page) == 0 {
 			break
 		}
-		offset += len(page)
 
 		for _, match := range page {
+			afterName = match.GuideName
+			afterItemKey = match.ItemKey
 			sourceIdentity := dynamicSourceIdentityForMatch(match, matchURLIdentityCounts)
 			if sourceIdentity == "" {
 				continue
@@ -412,30 +426,19 @@ func syncOneDynamicQueryBlockTx(ctx context.Context, tx *sql.Tx, query dynamicQu
 		nextSlotCursor = normalizeDynamicSlotCursor(query.NextSlotCursor)
 	}
 
+	staleChannelIDs := make([]int64, 0, len(existingRows))
 	for _, existing := range existingRows {
 		if _, ok := keepExistingChannelIDs[existing.ChannelID]; ok {
 			continue
 		}
-		deleteResult, err := tx.ExecContext(
-			ctx,
-			`DELETE FROM published_channels
-			 WHERE channel_id = ?
-			   AND channel_class = ?
-			   AND dynamic_query_id = ?`,
-			existing.ChannelID,
-			channels.ChannelClassDynamicGenerated,
-			query.QueryID,
-		)
+		staleChannelIDs = append(staleChannelIDs, existing.ChannelID)
+	}
+	if len(staleChannelIDs) > 0 {
+		removed, err := deleteDynamicGeneratedChannelsByChannelIDsTx(ctx, tx, staleChannelIDs)
 		if err != nil {
-			return channels.DynamicChannelSyncResult{}, query.NextSlotCursor, fmt.Errorf("delete stale generated channel %d: %w", existing.ChannelID, err)
+			return channels.DynamicChannelSyncResult{}, query.NextSlotCursor, err
 		}
-		rowsAffected, err := deleteResult.RowsAffected()
-		if err != nil {
-			return channels.DynamicChannelSyncResult{}, query.NextSlotCursor, fmt.Errorf("rows affected deleting stale generated channel %d: %w", existing.ChannelID, err)
-		}
-		if rowsAffected > 0 {
-			result.ChannelsRemoved++
-		}
+		result.ChannelsRemoved += removed
 	}
 
 	for slot := 0; slot < channels.DynamicGuideBlockMaxLen; slot++ {
@@ -482,9 +485,11 @@ func syncOneDynamicQueryBlockTx(ctx context.Context, tx *sql.Tx, query dynamicQu
 				existing.ChannelKey == channelKey &&
 				existing.ItemKey == itemKey &&
 				existing.SourceIdentity == sourceIdentity &&
-				existing.OrderIndex == orderIndex {
+				existing.OrderIndex == orderIndex &&
+				existing.QualityFloor.Equal(query.QualityFloor) {
 				result.ChannelsRetained++
 			} else {
+				floorBitrate, floorResolution, floorFPS := qualityFloorNulls(query.QualityFloor)
 				if _, err := tx.ExecContext(
 					ctx,
 					`UPDATE published_channels
@@ -501,6 +506,9 @@ func syncOneDynamicQueryBlockTx(ctx context.Context, tx *sql.Tx, query dynamicQu
 					     dynamic_group_names_json = '[]',
 					     dynamic_search_query = '',
 					     dynamic_search_regex = 0,
+					     quality_min_bitrate_bps = ?,
+					     quality_min_resolution = ?,
+					     quality_min_fps = ?,
 					     updated_at = ?
 					 WHERE channel_id = ?`,
 					channelKey,
@@ -510,6 +518,9 @@ func syncOneDynamicQueryBlockTx(ctx context.Context, tx *sql.Tx, query dynamicQu
 					query.QueryID,
 					itemKey,
 					sourceIdentity,
+					floorBitrate,
+					floorResolution,
+					floorFPS,
 					now,
 					existing.ChannelID,
 				); err != nil {
@@ -523,6 +534,7 @@ func syncOneDynamicQueryBlockTx(ctx context.Context, tx *sql.Tx, query dynamicQu
 			continue
 		}
 
+		floorBitrate, floorResolution, floorFPS := qualityFloorNulls(query.QualityFloor)
 		insertResult, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO published_channels (
@@ -540,10 +552,13 @@ func syncOneDynamicQueryBlockTx(ctx context.Context, tx *sql.Tx, query dynamicQu
 				dynamic_group_names_json,
 				dynamic_search_query,
 				dynamic_search_regex,
+				quality_min_bitrate_bps,
+				quality_min_resolution,
+				quality_min_fps,
 				created_at,
 				updated_at
 			)
-			VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 0, '', '[]', '', 0, ?, ?)`,
+			VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 0, '', '[]', '', 0, ?, ?, ?, ?, ?)`,
 			channels.ChannelClassDynamicGenerated,
 			channelKey,
 			guideNumberStr,
@@ -552,6 +567,9 @@ func syncOneDynamicQueryBlockTx(ctx context.Context, tx *sql.Tx, query dynamicQu
 			query.QueryID,
 			itemKey,
 			sourceIdentity,
+			floorBitrate,
+			floorResolution,
+			floorFPS,
 			now,
 			now,
 		)
@@ -638,19 +656,21 @@ func countDynamicQueryMatchesTx(ctx context.Context, tx *sql.Tx, spec catalogFil
 func countDynamicMatchURLIdentityOccurrencesTx(ctx context.Context, tx *sql.Tx, spec catalogFilterQuerySpec) (map[string]int, error) {
 	counts := make(map[string]int)
 	const queryPageSize = 512
-	offset := 0
+	afterName := ""
+	afterItemKey := ""
 
 	for {
-		page, err := listDynamicQueryMatchesPageTx(ctx, tx, spec, queryPageSize, offset)
+		page, err := listDynamicQueryMatchesPageTx(ctx, tx, spec, queryPageSize, afterName, afterItemKey)
 		if err != nil {
 			return nil, err
 		}
 		if len(page) == 0 {
 			break
 		}
-		offset += len(page)
 
 		for _, match := range page {
+			afterName = match.GuideName
+			afterItemKey = match.ItemKey
 			if normalizeDynamicTVGID(match.TVGID) != "" {
 				continue
 			}
@@ -711,15 +731,10 @@ func normalizeDynamicTVGID(raw string) string {
 }
 
 func normalizeDynamicSourceURLIdentity(raw string) string {
-	parsedURL, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
-		return ""
-	}
-	parsedURL.RawQuery = ""
-	parsedURL.Fragment = ""
-	parsedURL.User = nil
-	path := parsedURL.Path
-	return strings.ToLower(parsedURL.Scheme) + "://" + strings.ToLower(parsedURL.Host) + path
+	return urlcanon.Canonicalize(raw, urlcanon.Options{
+		RequireAbsolute: true,
+		StripUserInfo:   true,
+	})
 }
 
 func dynamicSourceIdentityFromItemKey(itemKey string) string {
@@ -805,23 +820,27 @@ func listDynamicQueryMatchesByItemKeysTx(ctx context.Context, tx *sql.Tx, spec c
 	return out, nil
 }
 
-func listDynamicQueryMatchesPageTx(ctx context.Context, tx *sql.Tx, spec catalogFilterQuerySpec, limit, offset int) ([]dynamicMatchRow, error) {
+func listDynamicQueryMatchesPageTx(ctx context.Context, tx *sql.Tx, spec catalogFilterQuerySpec, limit int, afterName, afterItemKey string) ([]dynamicMatchRow, error) {
 	if limit <= 0 {
 		return []dynamicMatchRow{}, nil
 	}
-	if offset < 0 {
-		offset = 0
-	}
+	afterName = strings.TrimSpace(afterName)
+	afterItemKey = strings.TrimSpace(afterItemKey)
 
 	query := `SELECT item_key, COALESCE(channel_key, ''), name, COALESCE(tvg_id, ''), COALESCE(stream_url, '')
 		FROM playlist_items INDEXED BY ` + spec.OrderIndex + `
-		WHERE ` + spec.WhereClause + `
-		ORDER BY name ASC, item_key ASC
-		LIMIT ? OFFSET ?`
-
-	args := make([]any, 0, len(spec.Args)+2)
+		WHERE ` + spec.WhereClause
+	args := make([]any, 0, len(spec.Args)+4)
 	args = append(args, spec.Args...)
-	args = append(args, limit, offset)
+	if afterName != "" || afterItemKey != "" {
+		query += `
+		  AND (name > ? OR (name = ? AND item_key > ?))`
+		args = append(args, afterName, afterName, afterItemKey)
+	}
+	query += `
+		ORDER BY name ASC, item_key ASC
+		LIMIT ?`
+	args = append(args, limit)
 
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -861,7 +880,10 @@ func listGeneratedChannelsForQueryTx(ctx context.Context, tx *sql.Tx, queryID in
 			guide_number,
 			guide_name,
 			COALESCE(channel_key, ''),
-			order_index
+			order_index,
+			quality_min_bitrate_bps,
+			quality_min_resolution,
+			quality_min_fps
 		FROM published_channels
 		WHERE channel_class = ?
 		  AND dynamic_query_id = ?
@@ -876,7 +898,12 @@ func listGeneratedChannelsForQueryTx(ctx context.Context, tx *sql.Tx, queryID in
 
 	out := make([]generatedChannelRow, 0)
 	for rows.Next() {
-		var row generatedChannelRow
+		var (
+			row           generatedChannelRow
+			minBitrateBPS sql.NullInt64
+			minResolution sql.NullInt64
+			minFPS        sql.NullFloat64
+		)
 		if err := rows.Scan(
 			&row.ChannelID,
 			&row.ItemKey,
@@ -885,9 +912,13 @@ func listGeneratedChannelsForQueryTx(ctx context.Context, tx *sql.Tx, queryID in
 			&row.GuideName,
 			&row.ChannelKey,
 			&row.OrderIndex,
+			&minBitrateBPS,
+			&minResolution,
+			&minFPS,
 		); err != nil {
 			return nil, fmt.Errorf("scan generated channel row: %w", err)
 		}
+		row.QualityFloor = qualityFloorFromNulls(minBitrateBPS, minResolution, minFPS)
 		row.ItemKey = strings.TrimSpace(row.ItemKey)
 		if row.ItemKey == "" {
 			continue
@@ -1009,45 +1040,26 @@ func ensureGeneratedChannelSourceTx(ctx context.Context, tx *sql.Tx, channelID i
 }
 
 func deleteDynamicGeneratedChannelsForQueryTx(ctx context.Context, tx *sql.Tx, queryID int64) (int, error) {
-	result, err := tx.ExecContext(
-		ctx,
-		`DELETE FROM published_channels
-		 WHERE channel_class = ?
-		   AND dynamic_query_id = ?`,
-		channels.ChannelClassDynamicGenerated,
-		queryID,
-	)
+	removed, err := deleteDynamicGeneratedChannelsWhereTx(ctx, tx, `dynamic_query_id = ?`, queryID)
 	if err != nil {
 		return 0, fmt.Errorf("delete generated channels for query %d: %w", queryID, err)
 	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("rows affected deleting generated channels for query %d: %w", queryID, err)
-	}
-	return int(rowsAffected), nil
+	return removed, nil
 }
 
 func deleteOrphanDynamicGeneratedChannelsTx(ctx context.Context, tx *sql.Tx) (int, error) {
-	result, err := tx.ExecContext(
+	removed, err := deleteDynamicGeneratedChannelsWhereTx(
 		ctx,
-		`DELETE FROM published_channels
-		 WHERE channel_class = ?
-		   AND (
-			 dynamic_query_id IS NULL OR
-			 NOT EXISTS (
-				 SELECT 1
-				 FROM dynamic_channel_queries q
-				 WHERE q.query_id = published_channels.dynamic_query_id
-			 )
-		   )`,
-		channels.ChannelClassDynamicGenerated,
+		tx,
+		`dynamic_query_id IS NULL OR
+		 NOT EXISTS (
+			 SELECT 1
+			 FROM dynamic_channel_queries q
+			 WHERE q.query_id = published_channels.dynamic_query_id
+		 )`,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("delete orphan generated channels: %w", err)
 	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("rows affected deleting orphan generated channels: %w", err)
-	}
-	return int(rowsAffected), nil
+	return removed, nil
 }

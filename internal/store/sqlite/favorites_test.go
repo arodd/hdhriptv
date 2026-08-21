@@ -3,8 +3,10 @@ package sqlite
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/arodd/hdhriptv/internal/channels"
 	"github.com/arodd/hdhriptv/internal/favorites"
 	"github.com/arodd/hdhriptv/internal/playlist"
 )
@@ -170,5 +172,47 @@ func TestFavoritesErrors(t *testing.T) {
 
 	if err := store.ReorderFavorites(ctx, []int64{one.FavID, one.FavID}, 100); err == nil {
 		t.Fatal("ReorderFavorites() expected duplicate id error")
+	}
+}
+
+func TestAddFavoriteRejectsTraditionalGuideRangeOverlap(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+		{ItemKey: "src:limit:1", ChannelKey: "name:limit-one", Name: "Limit One", Group: "A", StreamURL: "http://example.com/limit-one.ts"},
+		{ItemKey: "src:limit:2", ChannelKey: "name:limit-two", Name: "Limit Two", Group: "A", StreamURL: "http://example.com/limit-two.ts"},
+	}); err != nil {
+		t.Fatalf("UpsertPlaylistItems() error = %v", err)
+	}
+
+	first, err := store.AddFavorite(ctx, "src:limit:1", channels.DynamicGuideStart-1)
+	if err != nil {
+		t.Fatalf("AddFavorite(first near boundary) error = %v, want nil", err)
+	}
+	if first.GuideNumber != "9999" {
+		t.Fatalf("first favorite guide = %q, want 9999", first.GuideNumber)
+	}
+
+	if _, err := store.AddFavorite(ctx, "src:limit:2", channels.DynamicGuideStart-1); err == nil {
+		t.Fatal("AddFavorite(second near boundary) error = nil, want overlap error")
+	} else if !strings.Contains(err.Error(), "overlaps dynamic guide range") {
+		t.Fatalf("AddFavorite(second near boundary) error = %q, want overlap context", err.Error())
+	}
+
+	list, err := store.ListFavorites(ctx, false)
+	if err != nil {
+		t.Fatalf("ListFavorites() error = %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("len(ListFavorites) = %d, want 1 after rejected add", len(list))
+	}
+	if list[0].FavID != first.FavID || list[0].GuideNumber != "9999" {
+		t.Fatalf("favorite after rejected add = %+v, want fav_id=%d guide=9999", list[0], first.FavID)
 	}
 }

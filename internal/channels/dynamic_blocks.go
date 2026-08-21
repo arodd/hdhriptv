@@ -28,6 +28,9 @@ type DynamicChannelQuery struct {
 	SourceIDs   []int64  `json:"source_ids"`
 	SearchQuery string   `json:"search_query"`
 	SearchRegex bool     `json:"search_regex,omitempty"`
+	// QualityFloor is applied to every channel this block generates.
+	// Nil fields inherit the global quality floor.
+	QualityFloor *QualityFloor `json:"quality_floor,omitempty"`
 	// NextSlotCursor tracks where new dynamic matches should be placed next.
 	NextSlotCursor int   `json:"next_slot_cursor"`
 	OrderIndex     int   `json:"order_index"`
@@ -46,6 +49,8 @@ type DynamicChannelQueryCreate struct {
 	SourceIDs   []int64  `json:"source_ids"`
 	SearchQuery string   `json:"search_query"`
 	SearchRegex bool     `json:"search_regex,omitempty"`
+
+	QualityFloor *QualityFloor `json:"quality_floor,omitempty"`
 }
 
 // DynamicChannelQueryUpdate carries mutable fields for one dynamic query block.
@@ -57,6 +62,10 @@ type DynamicChannelQueryUpdate struct {
 	SourceIDs   *[]int64  `json:"source_ids,omitempty"`
 	SearchQuery *string   `json:"search_query,omitempty"`
 	SearchRegex *bool     `json:"search_regex,omitempty"`
+
+	// QualityFloor replaces the block floor when non-nil; an empty
+	// QualityFloor clears back to global inheritance.
+	QualityFloor *QualityFloor `json:"quality_floor,omitempty"`
 }
 
 // DynamicChannelSyncResult summarizes one full dynamic block materialization run.

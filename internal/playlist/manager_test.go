@@ -9,10 +9,19 @@ import (
 	"testing"
 )
 
+func mustNewManager(t testing.TB, client *http.Client, maxResponseBytes int64) *Manager {
+	t.Helper()
+	manager, err := NewManager(client, maxResponseBytes)
+	if err != nil {
+		t.Fatalf("NewManager() error = %v", err)
+	}
+	return manager
+}
+
 func TestManagerParseEachMatchesParse(t *testing.T) {
 	t.Parallel()
 
-	manager := NewManager(nil)
+	manager := mustNewManager(t, nil, DefaultMaxResponseBytes)
 	input := `#EXTM3U
 #EXTINF:-1 tvg-id="cnn.us" group-title="News",CNN
 http://example.com/cnn.ts
@@ -57,7 +66,7 @@ http://example.com/news-2.ts
 	}))
 	defer server.Close()
 
-	manager := NewManager(server.Client())
+	manager := mustNewManager(t, server.Client(), DefaultMaxResponseBytes)
 	got := make([]Item, 0, 2)
 	count, err := manager.FetchAndParseEach(t.Context(), server.URL, func(item Item) error {
 		got = append(got, item)
@@ -88,7 +97,7 @@ http://example.com/news-1.ts
 	}))
 	defer server.Close()
 
-	manager := NewManager(server.Client())
+	manager := mustNewManager(t, server.Client(), DefaultMaxResponseBytes)
 	wantErr := errors.New("stop")
 	_, err := manager.FetchAndParseEach(t.Context(), server.URL, func(Item) error {
 		return wantErr
@@ -98,10 +107,71 @@ http://example.com/news-1.ts
 	}
 }
 
+func TestManagerFetchAndParseEachEnforcesResponseSizeLimit(t *testing.T) {
+	t.Parallel()
+
+	payload := []byte("#EXTM3U\n#EXTINF:-1 group-title=\"News\",News One\nhttp://example.com/news-1.ts\n")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+
+	manager := mustNewManager(t, server.Client(), int64(len(payload)-1))
+	_, err := manager.FetchAndParseEach(t.Context(), server.URL, func(Item) error { return nil })
+	if !errors.Is(err, ErrPlaylistResponseTooLarge) {
+		t.Fatalf("FetchAndParseEach() error = %v, want ErrPlaylistResponseTooLarge", err)
+	}
+}
+
+func TestManagerFetchAndParseEachAcceptsResponseAtSizeLimit(t *testing.T) {
+	t.Parallel()
+
+	payload := []byte("#EXTM3U\n#EXTINF:-1 group-title=\"News\",News One\nhttp://example.com/news-1.ts\n")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+
+	manager := mustNewManager(t, server.Client(), int64(len(payload)))
+	count, err := manager.FetchAndParseEach(t.Context(), server.URL, func(Item) error { return nil })
+	if err != nil {
+		t.Fatalf("FetchAndParseEach() error = %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("FetchAndParseEach() count = %d, want 1", count)
+	}
+}
+
+func TestNewManagerUsesExplicitBoundedResponseLimit(t *testing.T) {
+	t.Parallel()
+
+	manager := mustNewManager(t, nil, DefaultMaxResponseBytes)
+	if manager.maxResponseBytes != DefaultMaxResponseBytes {
+		t.Fatalf("maxResponseBytes = %d, want %d", manager.maxResponseBytes, DefaultMaxResponseBytes)
+	}
+}
+
+func TestNewManagerRejectsInvalidResponseLimits(t *testing.T) {
+	t.Parallel()
+
+	if _, err := NewManager(nil, MaxResponseBytes); err != nil {
+		t.Fatalf("NewManager(maximum valid limit) error = %v", err)
+	}
+	for _, limit := range []int64{0, -1, MaxResponseBytes + 1} {
+		if _, err := NewManager(nil, limit); err == nil {
+			t.Fatalf("NewManager(limit=%d) error = nil, want validation failure", limit)
+		}
+	}
+}
+
 func TestManagerParsePreservesMeaningfulQueryVariants(t *testing.T) {
 	t.Parallel()
 
-	manager := NewManager(nil)
+	manager := mustNewManager(t, nil, DefaultMaxResponseBytes)
 	input := `#EXTM3U
 #EXTINF:-1 tvg-id="cnn.us" group-title="News",CNN HD
 http://example.com/cnn.ts?variant=hd&token=abc

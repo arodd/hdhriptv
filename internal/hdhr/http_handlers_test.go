@@ -531,16 +531,60 @@ func TestLineupStatusJSON(t *testing.T) {
 	}
 }
 
-func TestBaseURLPrefersForwardedHeaders(t *testing.T) {
+func TestBaseURLWithoutTrustedProxyIgnoresForwardedHeaders(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "http://localhost/discover.json", nil)
 	r.Host = "localhost:5004"
+	r.RemoteAddr = "192.0.2.10:12345"
 	r.Header.Set("X-Forwarded-Proto", "https")
 	r.Header.Set("X-Forwarded-Host", "hdhr.local")
 
 	got := BaseURL(r)
-	want := "https://hdhr.local"
+	want := "http://localhost:5004"
 	if got != want {
 		t.Fatalf("BaseURL() = %q, want %q", got, want)
+	}
+}
+
+func TestBaseURLWithTrustedProxyCIDRsHonorsForwardedHeaders(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "http://localhost/discover.json", nil)
+	r.Host = "localhost:5004"
+	r.RemoteAddr = "10.0.0.10:12345"
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.Header.Set("X-Forwarded-Host", "hdhr.local")
+
+	got := BaseURLWithTrustedProxyCIDRs(r, []string{"10.0.0.0/8"})
+	want := "https://hdhr.local"
+	if got != want {
+		t.Fatalf("BaseURLWithTrustedProxyCIDRs() = %q, want %q", got, want)
+	}
+}
+
+func TestDiscoverJSONTrustedProxyUsesForwardedPublicURL(t *testing.T) {
+	h := NewHandler(Config{
+		FriendlyName:      "HDHR IPTV",
+		DeviceID:          "1234ABCD",
+		DeviceAuth:        "token",
+		TunerCount:        2,
+		TrustedProxyCIDRs: []string{"10.0.0.0/8"},
+	}, fakeChannelsProvider{})
+
+	r := httptest.NewRequest(http.MethodGet, "http://internal.local/discover.json", nil)
+	r.Host = "internal.local:5004"
+	r.RemoteAddr = "10.0.0.10:12345"
+	r.Header.Set("Forwarded", `for=203.0.113.10;host=hdhr.example;proto=https`)
+	w := httptest.NewRecorder()
+
+	h.DiscoverJSON(w, r)
+
+	var out DiscoverResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if out.BaseURL != "https://hdhr.example" {
+		t.Fatalf("BaseURL = %q, want https://hdhr.example", out.BaseURL)
+	}
+	if out.LineupURL != "https://hdhr.example/lineup.json" {
+		t.Fatalf("LineupURL = %q, want https://hdhr.example/lineup.json", out.LineupURL)
 	}
 }
 
@@ -591,11 +635,17 @@ func TestDeviceDescriptionXML(t *testing.T) {
 	if out.Device.ServiceList[0].SCPDURL != UPnPConnectionSCPDPath {
 		t.Fatalf("serviceList[0].SCPDURL = %q, want %q", out.Device.ServiceList[0].SCPDURL, UPnPConnectionSCPDPath)
 	}
+	if out.Device.ServiceList[0].EventSubURL != "" {
+		t.Fatalf("serviceList[0].eventSubURL = %q, want omitted/empty", out.Device.ServiceList[0].EventSubURL)
+	}
 	if out.Device.ServiceList[1].ServiceType != UPnPServiceTypeContentDir {
 		t.Fatalf("serviceList[1].serviceType = %q, want %q", out.Device.ServiceList[1].ServiceType, UPnPServiceTypeContentDir)
 	}
 	if out.Device.ServiceList[1].ControlURL != UPnPContentDirectoryControlPath {
 		t.Fatalf("serviceList[1].controlURL = %q, want %q", out.Device.ServiceList[1].ControlURL, UPnPContentDirectoryControlPath)
+	}
+	if out.Device.ServiceList[1].EventSubURL != "" {
+		t.Fatalf("serviceList[1].eventSubURL = %q, want omitted/empty", out.Device.ServiceList[1].EventSubURL)
 	}
 }
 
@@ -629,6 +679,47 @@ func TestRegisterRoutesDeviceDescriptionAlias(t *testing.T) {
 	}
 	if out.Device.DeviceType != UPnPDeviceTypeMediaServer {
 		t.Fatalf("deviceType = %q, want %q", out.Device.DeviceType, UPnPDeviceTypeMediaServer)
+	}
+}
+
+func TestRegisterRoutesOmitsUPnPEventSubscriptionEndpoints(t *testing.T) {
+	h := NewHandler(Config{
+		FriendlyName: "HDHR IPTV",
+		DeviceID:     "1234ABCD",
+		DeviceAuth:   "token",
+		TunerCount:   2,
+	}, fakeChannelsProvider{})
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+	}{
+		{
+			name:   "connection manager subscribe",
+			method: "SUBSCRIBE",
+			path:   "/upnp/event/connection-manager",
+		},
+		{
+			name:   "content directory unsubscribe",
+			method: "UNSUBSCRIBE",
+			path:   "/upnp/event/content-directory",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(tc.method, "http://example.local"+tc.path, nil)
+			r.Host = "example.local:5004"
+			w := httptest.NewRecorder()
+
+			mux.ServeHTTP(w, r)
+
+			if w.Code != http.StatusNotFound {
+				t.Fatalf("status code = %d, want %d", w.Code, http.StatusNotFound)
+			}
+		})
 	}
 }
 

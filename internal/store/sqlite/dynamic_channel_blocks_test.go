@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -137,6 +138,91 @@ func TestSyncDynamicChannelBlocksMaterializesAndRetainsExistingOrder(t *testing.
 		t.Fatalf("second generated item ordering = [%s %s %s %s], want existing retained order + appended new item", secondRows[0].ItemKey, secondRows[1].ItemKey, secondRows[2].ItemKey, secondRows[3].ItemKey)
 	}
 	assertGuideRangeForTest(t, secondRows, 10000)
+}
+
+func TestSyncDynamicChannelBlocksPropagatesQualityFloor(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	bitrate := int64(2_000_000)
+	resolution := 1080
+	created, err := store.CreateDynamicChannelQuery(ctx, channels.DynamicChannelQueryCreate{
+		Enabled:     &[]bool{true}[0],
+		Name:        "Floor Block",
+		GroupName:   "News",
+		SearchQuery: "news",
+		QualityFloor: &channels.QualityFloor{
+			MinBitrateBPS: &bitrate,
+			MinResolution: &resolution,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDynamicChannelQuery() error = %v", err)
+	}
+	if created.QualityFloor == nil || created.QualityFloor.MinResolution == nil || *created.QualityFloor.MinResolution != 1080 {
+		t.Fatalf("created query QualityFloor = %+v, want resolution 1080", created.QualityFloor)
+	}
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+		{
+			ItemKey:    "src:news:floor-a",
+			ChannelKey: "name:floor a",
+			Name:       "News Floor A",
+			Group:      "News",
+			StreamURL:  "http://example.com/floor-a.ts",
+		},
+	}); err != nil {
+		t.Fatalf("UpsertPlaylistItems() error = %v", err)
+	}
+
+	if _, err := store.SyncDynamicChannelBlocks(ctx); err != nil {
+		t.Fatalf("SyncDynamicChannelBlocks() error = %v", err)
+	}
+
+	rows, err := loadGeneratedChannelsForTest(ctx, store, created.QueryID)
+	if err != nil {
+		t.Fatalf("loadGeneratedChannelsForTest() error = %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("len(rows) = %d, want 1", len(rows))
+	}
+	generated, err := store.GetChannelByGuideNumber(ctx, rows[0].GuideNumber)
+	if err != nil {
+		t.Fatalf("GetChannelByGuideNumber() error = %v", err)
+	}
+	if generated.QualityFloor == nil ||
+		generated.QualityFloor.MinBitrateBPS == nil || *generated.QualityFloor.MinBitrateBPS != 2_000_000 ||
+		generated.QualityFloor.MinResolution == nil || *generated.QualityFloor.MinResolution != 1080 {
+		t.Fatalf("generated channel QualityFloor = %+v, want block floor propagated", generated.QualityFloor)
+	}
+
+	// Update the block floor and re-sync: retained generated rows must pick
+	// up the new floor even though nothing else about them changed.
+	cleared := 0
+	_, err = store.UpdateDynamicChannelQuery(ctx, created.QueryID, channels.DynamicChannelQueryUpdate{
+		QualityFloor: &channels.QualityFloor{MinResolution: &cleared},
+	})
+	if err != nil {
+		t.Fatalf("UpdateDynamicChannelQuery() error = %v", err)
+	}
+	if _, err := store.SyncDynamicChannelBlocks(ctx); err != nil {
+		t.Fatalf("SyncDynamicChannelBlocks(after floor update) error = %v", err)
+	}
+	generated, err = store.GetChannelByGuideNumber(ctx, rows[0].GuideNumber)
+	if err != nil {
+		t.Fatalf("GetChannelByGuideNumber(after floor update) error = %v", err)
+	}
+	if generated.QualityFloor == nil || generated.QualityFloor.MinBitrateBPS != nil {
+		t.Fatalf("generated channel QualityFloor after update = %+v, want bitrate cleared", generated.QualityFloor)
+	}
+	if generated.QualityFloor.MinResolution == nil || *generated.QualityFloor.MinResolution != 0 {
+		t.Fatalf("generated channel resolution floor after update = %+v, want explicit 0", generated.QualityFloor.MinResolution)
+	}
 }
 
 func TestSyncDynamicChannelBlocksNoOpSyncAvoidsRowRewrites(t *testing.T) {
@@ -854,6 +940,102 @@ func TestSyncDynamicChannelBlocksDuplicateURLIdentityFallsBackToItemKey(t *testi
 	}
 }
 
+func TestSyncDynamicChannelBlocksDistinctMeaningfulQueryVariantsStayDistinctByURLIdentity(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	now := time.Now().UTC().Unix()
+	queryID := insertDynamicQueryForTest(t, store, true, "Variant Identity Block", "News", "variant", 0, now)
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+		{
+			ItemKey:    "src:variant:url:hd",
+			ChannelKey: "name:variant hd",
+			Name:       "Variant Feed HD",
+			Group:      "News",
+			StreamURL:  "HTTP://EXAMPLE.COM:80/live/variant.ts?token=one&variant=hd",
+		},
+		{
+			ItemKey:    "src:variant:url:sd",
+			ChannelKey: "name:variant sd",
+			Name:       "Variant Feed SD",
+			Group:      "News",
+			StreamURL:  "http://example.com/live/variant.ts?token=two&variant=sd",
+		},
+	}); err != nil {
+		t.Fatalf("UpsertPlaylistItems(initial) error = %v", err)
+	}
+	if _, err := store.SyncDynamicChannelBlocks(ctx); err != nil {
+		t.Fatalf("SyncDynamicChannelBlocks(initial) error = %v", err)
+	}
+
+	firstRows, err := loadGeneratedChannelsForTest(ctx, store, queryID)
+	if err != nil {
+		t.Fatalf("loadGeneratedChannelsForTest(initial) error = %v", err)
+	}
+	if len(firstRows) != 2 {
+		t.Fatalf("len(firstRows) = %d, want 2", len(firstRows))
+	}
+	firstByItem := make(map[string]generatedChannelRow, len(firstRows))
+	for _, row := range firstRows {
+		firstByItem[row.ItemKey] = row
+	}
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+		{
+			ItemKey:    "src:variant:url:hd:v2",
+			ChannelKey: "name:variant hd",
+			Name:       "Variant Feed HD Renamed",
+			Group:      "News",
+			StreamURL:  "http://example.com/live/variant.ts?token=rotated&variant=hd",
+		},
+		{
+			ItemKey:    "src:variant:url:sd:v2",
+			ChannelKey: "name:variant sd",
+			Name:       "Variant Feed SD Renamed",
+			Group:      "News",
+			StreamURL:  "http://example.com/live/variant.ts?token=rotated&variant=sd",
+		},
+	}); err != nil {
+		t.Fatalf("UpsertPlaylistItems(rotated) error = %v", err)
+	}
+
+	secondSync, err := store.SyncDynamicChannelBlocks(ctx)
+	if err != nil {
+		t.Fatalf("SyncDynamicChannelBlocks(rotated) error = %v", err)
+	}
+	if secondSync.ChannelsAdded != 0 || secondSync.ChannelsRemoved != 0 || secondSync.ChannelsUpdated != 2 {
+		t.Fatalf("secondSync stats = %+v, want add=0 remove=0 update=2", secondSync)
+	}
+
+	secondRows, err := loadGeneratedChannelsForTest(ctx, store, queryID)
+	if err != nil {
+		t.Fatalf("loadGeneratedChannelsForTest(rotated) error = %v", err)
+	}
+	if len(secondRows) != 2 {
+		t.Fatalf("len(secondRows) = %d, want 2", len(secondRows))
+	}
+	secondByItem := make(map[string]generatedChannelRow, len(secondRows))
+	for _, row := range secondRows {
+		secondByItem[row.ItemKey] = row
+	}
+
+	if secondByItem["src:variant:url:hd:v2"].ChannelID != firstByItem["src:variant:url:hd"].ChannelID {
+		t.Fatalf("hd variant channel_id changed from %d to %d", firstByItem["src:variant:url:hd"].ChannelID, secondByItem["src:variant:url:hd:v2"].ChannelID)
+	}
+	if secondByItem["src:variant:url:sd:v2"].ChannelID != firstByItem["src:variant:url:sd"].ChannelID {
+		t.Fatalf("sd variant channel_id changed from %d to %d", firstByItem["src:variant:url:sd"].ChannelID, secondByItem["src:variant:url:sd:v2"].ChannelID)
+	}
+	if secondByItem["src:variant:url:hd:v2"].ChannelID == secondByItem["src:variant:url:sd:v2"].ChannelID {
+		t.Fatalf("meaningful query variants collapsed onto one channel_id: %#v", secondByItem)
+	}
+}
+
 func TestDynamicSourceIdentityUniqueIndexRejectsDuplicateQueryIdentity(t *testing.T) {
 	ctx := context.Background()
 
@@ -1453,7 +1635,7 @@ func TestDynamicQueryMatchPageQueryPlanAvoidsTempBTreeBroadAndGrouped(t *testing
 		t.Fatalf("UpsertPlaylistItems() error = %v", err)
 	}
 
-	broadPlan, err := explainDynamicQueryMatchPagePlan(ctx, store.db, nil, "", channels.DynamicGuideBlockMaxLen+1, 0)
+	broadPlan, err := explainDynamicQueryMatchPagePlan(ctx, store.db, nil, nil, "", channels.DynamicGuideBlockMaxLen+1, "", "")
 	if err != nil {
 		t.Fatalf("explainDynamicQueryMatchPagePlan(broad) error = %v", err)
 	}
@@ -1468,7 +1650,7 @@ func TestDynamicQueryMatchPageQueryPlanAvoidsTempBTreeBroadAndGrouped(t *testing
 		t.Fatalf("broad query plan unexpectedly includes temp order-by sort: %q", strings.Join(broadPlan, " | "))
 	}
 
-	groupedPlan, err := explainDynamicQueryMatchPagePlan(ctx, store.db, []string{"Group 005"}, "channel", channels.DynamicGuideBlockMaxLen+1, 0)
+	groupedPlan, err := explainDynamicQueryMatchPagePlan(ctx, store.db, nil, []string{"Group 005"}, "channel", channels.DynamicGuideBlockMaxLen+1, "", "")
 	if err != nil {
 		t.Fatalf("explainDynamicQueryMatchPagePlan(grouped) error = %v", err)
 	}
@@ -1486,10 +1668,12 @@ func TestDynamicQueryMatchPageQueryPlanAvoidsTempBTreeBroadAndGrouped(t *testing
 	orGroupedPlan, err := explainDynamicQueryMatchPagePlan(
 		ctx,
 		store.db,
+		nil,
 		[]string{"Group 005"},
 		"channel 00005 | channel 00045 | channel 00085 | channel 00125 | channel 00165 | channel 00205",
 		channels.DynamicGuideBlockMaxLen+1,
-		0,
+		"",
+		"",
 	)
 	if err != nil {
 		t.Fatalf("explainDynamicQueryMatchPagePlan(or grouped) error = %v", err)
@@ -1503,6 +1687,67 @@ func TestDynamicQueryMatchPageQueryPlanAvoidsTempBTreeBroadAndGrouped(t *testing
 	}
 	if planContains(orGroupedPlan, "use temp b-tree for order by") {
 		t.Fatalf("OR grouped query plan unexpectedly includes temp order-by sort: %q", strings.Join(orGroupedPlan, " | "))
+	}
+}
+
+func TestDynamicQueryMatchPageSourceFilteredGroupedQueryPlanUsesSourceSelectiveOrderedIndex(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	secondary, err := store.CreatePlaylistSource(ctx, playlist.PlaylistSourceCreate{
+		Name:        "Dynamic Plan Secondary",
+		PlaylistURL: "http://example.com/dynamic-plan-secondary.m3u?token=seed",
+		TunerCount:  2,
+	})
+	if err != nil {
+		t.Fatalf("CreatePlaylistSource(secondary) error = %v", err)
+	}
+
+	if err := store.UpsertPlaylistItemsForSource(ctx, primaryPlaylistSourceID, generateCatalogBenchmarkItems(4000)); err != nil {
+		t.Fatalf("UpsertPlaylistItemsForSource(primary) error = %v", err)
+	}
+
+	secondaryItems := make([]playlist.Item, 0, 200)
+	for i := 0; i < 200; i++ {
+		secondaryItems = append(secondaryItems, playlist.Item{
+			ItemKey:    fmt.Sprintf("src:dynamic-plan:secondary:%04d", i),
+			ChannelKey: fmt.Sprintf("name:dynamic-plan-secondary-%04d", i),
+			Name:       fmt.Sprintf("Dynamic Plan Secondary %04d", i),
+			Group:      "Plan Group 05",
+			StreamURL:  fmt.Sprintf("http://example.com/dynamic-plan/%04d.ts?token=%d", i, i),
+		})
+	}
+	if err := store.UpsertPlaylistItemsForSource(ctx, secondary.SourceID, secondaryItems); err != nil {
+		t.Fatalf("UpsertPlaylistItemsForSource(secondary) error = %v", err)
+	}
+
+	planDetails, err := explainDynamicQueryMatchPagePlan(
+		ctx,
+		store.db,
+		[]int64{secondary.SourceID},
+		[]string{"Plan Group 05"},
+		"dynamic plan secondary",
+		128,
+		"",
+		"",
+	)
+	if err != nil {
+		t.Fatalf("explainDynamicQueryMatchPagePlan(source filtered grouped) error = %v", err)
+	}
+	if len(planDetails) == 0 {
+		t.Fatal("expected source-filtered grouped query-plan rows")
+	}
+	t.Logf("dynamic match source-filtered grouped query plan: %s", strings.Join(planDetails, " | "))
+	if !planContains(planDetails, "idx_playlist_active_source_group_name_name_item") {
+		t.Fatalf("source-filtered grouped plan missing source/group ordered index: %q", strings.Join(planDetails, " | "))
+	}
+	if planContains(planDetails, "use temp b-tree for order by") {
+		t.Fatalf("source-filtered grouped plan unexpectedly includes temp order-by sort: %q", strings.Join(planDetails, " | "))
 	}
 }
 
@@ -1830,21 +2075,27 @@ func loadDynamicSyncUpdateAuditCountForTest(t *testing.T, ctx context.Context, s
 	return count
 }
 
-func explainDynamicQueryMatchPagePlan(ctx context.Context, db *sql.DB, groupNames []string, searchQuery string, limit, offset int) ([]string, error) {
-	spec, err := buildCatalogFilterQuerySpec(groupNames, searchQuery, false)
+func explainDynamicQueryMatchPagePlan(ctx context.Context, db *sql.DB, sourceIDs []int64, groupNames []string, searchQuery string, limit int, afterName, afterItemKey string) ([]string, error) {
+	spec, err := buildCatalogFilterQuerySpecWithSourceIDs(sourceIDs, groupNames, searchQuery, false)
 	if err != nil {
 		return nil, err
 	}
 	query := `EXPLAIN QUERY PLAN
 		SELECT item_key, COALESCE(channel_key, ''), name
 		FROM playlist_items INDEXED BY ` + spec.OrderIndex + `
-		WHERE ` + spec.WhereClause + `
-		ORDER BY name ASC, item_key ASC
-		LIMIT ? OFFSET ?`
+		WHERE ` + spec.WhereClause
 
-	args := make([]any, 0, len(spec.Args)+2)
+	args := make([]any, 0, len(spec.Args)+4)
 	args = append(args, spec.Args...)
-	args = append(args, limit, offset)
+	if strings.TrimSpace(afterName) != "" || strings.TrimSpace(afterItemKey) != "" {
+		query += `
+		  AND (name > ? OR (name = ? AND item_key > ?))`
+		args = append(args, afterName, afterName, afterItemKey)
+	}
+	query += `
+		ORDER BY name ASC, item_key ASC
+		LIMIT ?`
+	args = append(args, limit)
 
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {

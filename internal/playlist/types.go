@@ -8,6 +8,7 @@ var (
 	ErrPrimaryPlaylistSourceDelete      = errors.New("primary playlist source cannot be deleted")
 	ErrPrimaryPlaylistSourceOrderChange = errors.New("primary playlist source cannot be removed from reorder set")
 	ErrNoEnabledPlaylistSources         = errors.New("at least one enabled playlist source is required")
+	ErrPlaylistResponseTooLarge         = errors.New("playlist response exceeds configured size limit")
 )
 
 // Item is a normalized playlist entry used by catalog and favorites workflows.
@@ -26,9 +27,6 @@ type Item struct {
 	LastSeenAt         int64
 	Active             bool
 }
-
-// ItemStream incrementally emits playlist items to a callback.
-type ItemStream func(yield func(Item) error) error
 
 // Group represents a playlist group with item count.
 type Group struct {

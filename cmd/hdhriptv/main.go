@@ -32,6 +32,7 @@ import (
 	httpmw "github.com/arodd/hdhriptv/internal/http/middleware"
 	"github.com/arodd/hdhriptv/internal/jobs"
 	"github.com/arodd/hdhriptv/internal/logging"
+	"github.com/arodd/hdhriptv/internal/netutil"
 	"github.com/arodd/hdhriptv/internal/playlist"
 	"github.com/arodd/hdhriptv/internal/reconcile"
 	"github.com/arodd/hdhriptv/internal/scheduler"
@@ -42,9 +43,9 @@ import (
 )
 
 const (
-	initialPlaylistSyncAttemptTimeout = 2 * time.Minute
-	initialPlaylistSyncRetryBudget    = 3 * time.Minute
-	initialPlaylistSyncRetryAttempts  = 4
+	defaultInitialPlaylistSyncAttemptTimeout = 5 * time.Minute
+	defaultInitialPlaylistSyncRetryBudget    = 6 * time.Minute
+	initialPlaylistSyncRetryAttempts         = 4
 
 	initialPlaylistSyncRetryBaseDelay = 1 * time.Second
 	initialPlaylistSyncRetryMaxDelay  = 8 * time.Second
@@ -52,6 +53,11 @@ const (
 	initialPlaylistSyncReadyTimeout  = 10 * time.Second
 	initialPlaylistSyncReadyInterval = 100 * time.Millisecond
 )
+
+type initialPlaylistSyncTimeoutConfig struct {
+	attemptTimeout time.Duration
+	retryBudget    time.Duration
+}
 
 var reInitialPlaylistSyncJellyfin5xx = regexp.MustCompile(`failed:\s*5\d\d\b`)
 
@@ -84,6 +90,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
 		os.Exit(2)
 	}
+	warnOpenAdmin, err := validateOpenAdminExposure(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
+		os.Exit(2)
+	}
 
 	logRuntime, err := logging.New(cfg.LogLevel, cfg.LogDir)
 	if err != nil {
@@ -97,6 +108,14 @@ func main() {
 	}()
 	logger := logRuntime.Logger
 	slog.SetDefault(logger)
+	if warnOpenAdmin {
+		logger.Warn(
+			"admin routes exposed without authentication via compatibility override",
+			"http_addr", cfg.HTTPAddr,
+			"legacy_http_addr", cfg.LegacyHTTPAddr,
+			"allow_open_admin", cfg.AllowOpenAdmin,
+		)
+	}
 
 	discoveryAdvertisedTunerCount := cfg.DiscoveryAdvertisedTunerCount()
 	discoveryTunerCountCapped := cfg.DiscoveryTunerCountCapped()
@@ -201,7 +220,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "dvr service error: %v\n", err)
 		os.Exit(1)
 	}
-	manager := playlist.NewManager(nil)
+	manager, err := playlist.NewManager(nil, cfg.PlaylistMaxResponseBytes)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "playlist manager error: %v\n", err)
+		os.Exit(2)
+	}
 	refresher := playlist.NewRefresher(manager, store, logger)
 
 	reconcilerSvc, err := reconcile.New(store, channelsSvc)
@@ -383,6 +406,17 @@ func main() {
 			jobs.JobPlaylistSync:   playlistSyncJob.Run,
 			jobs.JobAutoPrioritize: autoPrioritizeJob.Run,
 		},
+		ReloadAnalyzer: func(ctx context.Context) error {
+			analyzerCfg, err := loadAnalyzerConfig(ctx, store, cfg.FFmpegPath, cfg.FFprobePath)
+			if err != nil {
+				return fmt.Errorf("load analyzer config: %w", err)
+			}
+			streamAnalyzer, err := analyzer.NewFFmpegAnalyzer(analyzerCfg)
+			if err != nil {
+				return fmt.Errorf("build analyzer: %w", err)
+			}
+			return autoPrioritizeJob.ReplaceAnalyzer(streamAnalyzer)
+		},
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "admin handler error: %v\n", err)
@@ -400,6 +434,7 @@ func main() {
 		DeviceID:                         cfg.DeviceID,
 		DeviceAuth:                       cfg.DeviceAuth,
 		TunerCount:                       discoveryAdvertisedTunerCount,
+		TrustedProxyCIDRs:                cfg.RateLimitTrustedProxies,
 		ContentDirectoryUpdateIDCacheTTL: cfg.UPnPContentDirectoryUpdateIDCacheTTL,
 	}, channelsSvc)
 	ffmpegCopyRegenerateTimestamps := cfg.FFmpegCopyRegenerateTimestamps
@@ -436,15 +471,21 @@ func main() {
 		BufferPublishFlushInterval:           cfg.BufferFlushInterval,
 		BufferTSAlign188:                     cfg.BufferTSAlign188,
 		StallDetect:                          cfg.StallDetect,
+		StallFailoverGrace:                   cfg.StallFailoverGrace,
 		StallHardDeadline:                    cfg.StallHardDeadline,
 		StallPolicy:                          cfg.StallPolicy,
 		StallMaxFailoversPerStall:            cfg.StallMaxFailovers,
 		CycleFailureMinHealth:                cfg.CycleFailureMinHealth,
+		SourceProfileFreshness:               cfg.SourceProfileFreshness,
 		RecoveryFillerEnabled:                cfg.RecoveryFillerEnabled,
 		RecoveryFillerMode:                   cfg.RecoveryFillerMode,
+		RecoveryFillerGraceMode:              cfg.RecoveryFillerGraceMode,
 		RecoveryFillerInterval:               cfg.RecoveryFillerInterval,
 		RecoveryFillerText:                   cfg.RecoveryFillerText,
 		RecoveryFillerEnableAudio:            cfg.RecoveryFillerEnableAudio,
+		QualityFloorMinBitrateBPS:            cfg.QualityFloorMinBitrateBPS,
+		QualityFloorMinResolution:            cfg.QualityFloorMinResolution,
+		QualityFloorMinFPS:                   cfg.QualityFloorMinFPS,
 		SubscriberJoinLagBytes:               cfg.SubscriberJoinLag,
 		SubscriberSlowClientPolicy:           cfg.SubscriberSlowPolicy,
 		SubscriberMaxBlockedWrite:            cfg.SubscriberMaxBlocked,
@@ -675,13 +716,21 @@ func main() {
 		"buffer_publish_flush_interval", cfg.BufferFlushInterval.String(),
 		"buffer_ts_align_188", cfg.BufferTSAlign188,
 		"stall_detect", cfg.StallDetect.String(),
+		"stall_failover_grace", cfg.StallFailoverGrace.String(),
+		"stall_hard_failover_threshold", (cfg.StallDetect + cfg.StallFailoverGrace).String(),
 		"stall_hard_deadline", cfg.StallHardDeadline.String(),
+		"stall_timing_strict", cfg.StallTimingStrict,
 		"stall_policy", cfg.StallPolicy,
 		"stall_max_failovers_per_stall", cfg.StallMaxFailovers,
 		"cycle_failure_min_health", cfg.CycleFailureMinHealth.String(),
+		"source_profile_freshness", cfg.SourceProfileFreshness.String(),
 		"recovery_filler_enabled", cfg.RecoveryFillerEnabled,
 		"recovery_filler_mode", cfg.RecoveryFillerMode,
+		"recovery_filler_grace_mode", cfg.RecoveryFillerGraceMode,
 		"recovery_filler_interval", cfg.RecoveryFillerInterval.String(),
+		"quality_floor_min_bitrate_bps", cfg.QualityFloorMinBitrateBPS,
+		"quality_floor_min_resolution", cfg.QualityFloorMinResolution,
+		"quality_floor_min_fps", cfg.QualityFloorMinFPS,
 		"recovery_transition_strategy", "default",
 		"recovery_filler_text", cfg.RecoveryFillerText,
 		"recovery_filler_enable_audio", cfg.RecoveryFillerEnableAudio,
@@ -755,6 +804,9 @@ func main() {
 	if playlistURLConfigured {
 		if err := runInitialPlaylistSyncAfterListenerStart(ctx, logger, cfg.HTTPAddr, func(syncCtx context.Context) error {
 			return runAndWaitPlaylistSync(syncCtx, jobRunner, playlistSyncJob.Run)
+		}, initialPlaylistSyncTimeoutConfig{
+			attemptTimeout: cfg.InitialPlaylistSyncAttemptTimeout,
+			retryBudget:    cfg.InitialPlaylistSyncRetryBudget,
 		}); err != nil {
 			logger.Error("initial playlist sync failed", "error", err)
 		}
@@ -1235,11 +1287,20 @@ func logFFmpegRWTimeoutStallDetectWarning(logger *slog.Logger, cfg config.Config
 	if !shouldWarnFFmpegRWTimeoutAgainstStallDetect(cfg) {
 		return
 	}
+	requiredBudget, bounded := cfg.FFmpegReconnectRecoveryBudget(500 * time.Millisecond)
+	hardThreshold := cfg.StallDetect + cfg.StallFailoverGrace
 	logger.Warn(
-		"ffmpeg rw_timeout is greater than or equal to stall-detect; ffmpeg input timeout may preempt shared-session stall recovery",
+		"shared-session hard failover may preempt ffmpeg input timeout/reconnect recovery",
 		"stream_mode", cfg.StreamMode,
 		"ffmpeg_rw_timeout", cfg.FFmpegRWTimeout.String(),
+		"ffmpeg_reconnect_enabled", cfg.FFmpegReconnectEnabled,
+		"ffmpeg_reconnect_delay_max", cfg.FFmpegReconnectDelayMax.String(),
+		"ffmpeg_reconnect_max_retries", cfg.FFmpegReconnectMaxRetries,
+		"ffmpeg_reconnect_budget_bounded", bounded,
+		"ffmpeg_reconnect_recovery_budget", requiredBudget.String(),
 		"stall_detect", cfg.StallDetect.String(),
+		"stall_failover_grace", cfg.StallFailoverGrace.String(),
+		"stall_hard_failover_threshold", hardThreshold.String(),
 	)
 }
 
@@ -1248,13 +1309,20 @@ func shouldWarnFFmpegRWTimeoutAgainstStallDetect(cfg config.Config) bool {
 	if normalizedMode != "ffmpeg-copy" && normalizedMode != "ffmpeg-transcode" {
 		return false
 	}
-	if cfg.FFmpegRWTimeout <= 0 {
-		return false
-	}
 	if cfg.StallDetect <= 0 {
 		return false
 	}
-	return cfg.FFmpegRWTimeout >= cfg.StallDetect
+	if cfg.StallFailoverGrace < 0 {
+		return false
+	}
+	requiredBudget, bounded := cfg.FFmpegReconnectRecoveryBudget(500 * time.Millisecond)
+	if requiredBudget <= 0 {
+		return false
+	}
+	if !bounded {
+		return true
+	}
+	return cfg.StallDetect+cfg.StallFailoverGrace < requiredBudget
 }
 
 func syncDVRScheduleSettings(
@@ -1288,8 +1356,8 @@ func migrateTraditionalGuideStart(ctx context.Context, migrator traditionalGuide
 	if migrator == nil {
 		return false, 0, fmt.Errorf("channels service is not configured")
 	}
-	if startGuideNumber < 1 {
-		return false, 0, fmt.Errorf("traditional guide start must be at least 1")
+	if err := channels.ValidateTraditionalGuideStart(startGuideNumber); err != nil {
+		return false, 0, fmt.Errorf("traditional guide start %s", err)
 	}
 
 	currentChannels, err := migrator.List(ctx)
@@ -1298,6 +1366,9 @@ func migrateTraditionalGuideStart(ctx context.Context, migrator traditionalGuide
 	}
 	if len(currentChannels) == 0 {
 		return false, 0, nil
+	}
+	if err := channels.ValidateTraditionalGuideRange(startGuideNumber, len(currentChannels)); err != nil {
+		return false, len(currentChannels), fmt.Errorf("traditional guide start range validation: %w", err)
 	}
 
 	channelIDs := make([]int64, 0, len(currentChannels))
@@ -1408,6 +1479,7 @@ func runInitialPlaylistSyncAfterListenerStart(
 	logger *slog.Logger,
 	httpAddr string,
 	runSync func(context.Context) error,
+	timeouts initialPlaylistSyncTimeoutConfig,
 ) error {
 	if runSync == nil {
 		return fmt.Errorf("initial playlist sync runner is required")
@@ -1415,9 +1487,20 @@ func runInitialPlaylistSyncAfterListenerStart(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if timeouts.attemptTimeout <= 0 {
+		return fmt.Errorf("initial playlist sync attempt timeout must be positive")
+	}
+	if timeouts.retryBudget <= timeouts.attemptTimeout {
+		return fmt.Errorf("initial playlist sync retry budget must be greater than attempt timeout")
+	}
 
 	phaseStartedAt := time.Now()
-	logger.Info("initial playlist sync phase", "initial_sync_phase", "scheduled_after_listener_start")
+	logger.Info(
+		"initial playlist sync phase",
+		"initial_sync_phase", "scheduled_after_listener_start",
+		"attempt_timeout", timeouts.attemptTimeout,
+		"retry_budget", timeouts.retryBudget,
+	)
 
 	readyCtx, readyCancel := context.WithTimeout(ctx, initialPlaylistSyncReadyTimeout)
 	defer readyCancel()
@@ -1431,7 +1514,7 @@ func runInitialPlaylistSyncAfterListenerStart(
 		return err
 	}
 
-	budgetCtx, budgetCancel := context.WithTimeout(ctx, initialPlaylistSyncRetryBudget)
+	budgetCtx, budgetCancel := context.WithTimeout(ctx, timeouts.retryBudget)
 	defer budgetCancel()
 
 	var lastErr error
@@ -1440,7 +1523,7 @@ func runInitialPlaylistSyncAfterListenerStart(
 			break
 		}
 
-		attemptCtx, attemptCancel := context.WithTimeout(budgetCtx, initialPlaylistSyncAttemptTimeout)
+		attemptCtx, attemptCancel := context.WithTimeout(budgetCtx, timeouts.attemptTimeout)
 		err := runSync(attemptCtx)
 		attemptCancel()
 		if err == nil {
@@ -1643,16 +1726,31 @@ func debugRequestLogger(next http.Handler, enabled bool) http.Handler {
 }
 
 func readinessProbeURL(httpAddr string) (string, error) {
-	host, port, err := net.SplitHostPort(strings.TrimSpace(httpAddr))
+	listenAddr, err := netutil.ParseListenAddress(httpAddr)
 	if err != nil {
 		return "", fmt.Errorf("invalid http listen addr %q: %w", httpAddr, err)
 	}
-	host = strings.TrimSpace(host)
-	switch host {
-	case "", "0.0.0.0", "::":
+	host := listenAddr.Host
+	if listenAddr.HostWildcard {
 		host = "127.0.0.1"
 	}
-	return "http://" + net.JoinHostPort(host, strings.TrimSpace(port)) + "/healthz", nil
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(listenAddr.Port)) + "/healthz", nil
+}
+
+func validateOpenAdminExposure(cfg config.Config) (bool, error) {
+	exposed, err := cfg.AdminSurfaceExposedNonLoopback()
+	if err != nil {
+		return false, err
+	}
+	if !exposed || strings.TrimSpace(cfg.AdminBasicAuth) != "" {
+		return false, nil
+	}
+	if cfg.AllowOpenAdmin {
+		return true, nil
+	}
+	return false, fmt.Errorf(
+		"admin-auth is required when http listeners are non-loopback; configure --admin-auth, bind listeners to loopback, or set --allow-open-admin=true for temporary insecure compatibility",
+	)
 }
 
 func initialPlaylistSyncRetryDelay(attempt int) time.Duration {

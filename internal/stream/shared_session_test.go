@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -641,6 +642,82 @@ func (p *testRecoveryFillerCloseErrorProducer) Start(context.Context) (io.ReadCl
 
 func (p *testRecoveryFillerCloseErrorProducer) Describe() string {
 	return "test:recovery_filler_close_error"
+}
+
+type testRecoveryFillerBlockingReader struct {
+	readStartedCh  chan struct{}
+	closeStartedCh chan struct{}
+	releaseCh      chan struct{}
+	closeOnce      sync.Once
+	mu             sync.Mutex
+	closeCalls     int
+}
+
+func newTestRecoveryFillerBlockingReader() *testRecoveryFillerBlockingReader {
+	return &testRecoveryFillerBlockingReader{
+		readStartedCh:  make(chan struct{}, 1),
+		closeStartedCh: make(chan struct{}),
+		releaseCh:      make(chan struct{}),
+	}
+}
+
+func (r *testRecoveryFillerBlockingReader) Read([]byte) (int, error) {
+	if r == nil {
+		return 0, io.EOF
+	}
+	select {
+	case r.readStartedCh <- struct{}{}:
+	default:
+	}
+	<-r.releaseCh
+	return 0, io.EOF
+}
+
+func (r *testRecoveryFillerBlockingReader) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	r.closeCalls++
+	r.mu.Unlock()
+	r.closeOnce.Do(func() { close(r.closeStartedCh) })
+	<-r.releaseCh
+	return nil
+}
+
+func (r *testRecoveryFillerBlockingReader) closeCallCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closeCalls
+}
+
+func (r *testRecoveryFillerBlockingReader) release() {
+	if r == nil {
+		return
+	}
+	select {
+	case <-r.releaseCh:
+	default:
+		close(r.releaseCh)
+	}
+}
+
+type testRecoveryFillerBlockingProducer struct {
+	reader io.ReadCloser
+}
+
+func (p *testRecoveryFillerBlockingProducer) Start(context.Context) (io.ReadCloser, error) {
+	if p == nil {
+		return nil, nil
+	}
+	return p.reader, nil
+}
+
+func (p *testRecoveryFillerBlockingProducer) Describe() string {
+	return "test:recovery_filler_blocking"
 }
 
 type listOnlyChannelsProvider struct {
@@ -3878,6 +3955,93 @@ func TestStartCurrentSourceWithBackoffRecordsPenaltyForTrueAlternateStartupFailu
 	}
 }
 
+func TestStartCurrentSourceWithBackoffLogsNormalizedStartupFailureSchema(t *testing.T) {
+	alternate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "alternate unavailable", http.StatusNotFound)
+	}))
+	defer alternate.Close()
+
+	logs := newTestLogBuffer()
+	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	provider := &fakeChannelsProvider{}
+	manager := NewSessionManager(SessionManagerConfig{
+		Mode:                       "direct",
+		Logger:                     logger,
+		StartupTimeout:             700 * time.Millisecond,
+		FailoverTotalTimeout:       1200 * time.Millisecond,
+		MinProbeBytes:              testVideoAudioStartupMinProbeBytes(),
+		BufferChunkBytes:           188,
+		BufferPublishFlushInterval: 10 * time.Millisecond,
+		SessionIdleTimeout:         500 * time.Millisecond,
+	}, NewPool(1), provider)
+	if manager == nil {
+		t.Fatal("manager is nil")
+	}
+
+	session := &sharedRuntimeSession{
+		manager: manager,
+		channel: channels.Channel{
+			ChannelID:   1,
+			GuideNumber: "101",
+			GuideName:   "News",
+			Enabled:     true,
+		},
+		ctx:                        context.Background(),
+		cancel:                     func() {},
+		readyCh:                    make(chan struct{}),
+		subscribers:                map[uint64]SubscriberStats{1: {SubscriberID: 1}},
+		sourceID:                   10,
+		shortLivedRecoveryBySource: make(map[int64]shortLivedRecoveryPenalty),
+		startedAt:                  time.Now().UTC(),
+	}
+
+	reader, _, err := session.startCurrentSourceWithBackoff(
+		context.Background(),
+		channels.Source{
+			SourceID:      11,
+			ChannelID:     1,
+			ItemKey:       "src:news:alternate",
+			StreamURL:     alternate.URL,
+			PriorityIndex: 1,
+			Enabled:       true,
+		},
+		1200*time.Millisecond,
+		3,
+		"stall_detected",
+		1,
+	)
+	if reader != nil {
+		_ = reader.Close()
+	}
+	if err == nil {
+		t.Fatal("startCurrentSourceWithBackoff() error = nil, want startup failure")
+	}
+
+	logText := logs.String()
+	for _, needle := range []string{
+		"msg=\"shared session source startup failed\"",
+		"recovery_cycle=3",
+		"recovery_reason=stall_detected",
+		"recovery_attempt=1",
+		"recovery_max_attempts=1",
+		"source_startup_probe_raw_bytes=0",
+		"source_startup_probe_trimmed_bytes=0",
+		"source_startup_probe_cutover_offset=0",
+		"source_startup_probe_dropped_bytes=0",
+		"source_startup_probe_bytes=0",
+		"source_startup_random_access_ready=false",
+		"source_startup_inventory_method=",
+		"source_startup_component_state=undetected",
+		"source_startup_retry_relaxed_probe=false",
+		"source_startup_retry_reason=",
+	} {
+		if !strings.Contains(logText, needle) {
+			t.Fatalf("logs = %q, want %q", logText, needle)
+		}
+	}
+}
+
 func TestStartSourceWithCandidatesIgnoresIdleCanceledAlternatePenaltyAfterReattach(t *testing.T) {
 	requestArrived := make(chan struct{}, 1)
 	requestCanceled := make(chan struct{}, 1)
@@ -5406,6 +5570,1481 @@ func TestSessionManagerStallRecoveryRetriesCurrentSource(t *testing.T) {
 	}
 }
 
+func TestEvaluateQualityFloorProfile(t *testing.T) {
+	floor := resolvedQualityFloor{minBitrateBPS: 1_000_000, minResolution: 720, minFPS: 24}
+	profile := streamProfile{Width: 1280, Height: 720, FrameRate: 30, BitrateBPS: 2_000_000}
+	if v := evaluateQualityFloorProfile(profile, floor); v != nil {
+		t.Fatalf("evaluateQualityFloorProfile(healthy) = %+v, want nil", v)
+	}
+
+	lowRes := profile
+	lowRes.Height = 480
+	if v := evaluateQualityFloorProfile(lowRes, floor); v == nil || v.Metric != "resolution" || v.Measured != 480 || v.Floor != 720 {
+		t.Fatalf("evaluateQualityFloorProfile(lowRes) = %+v, want resolution 480<720", v)
+	}
+
+	lowFPS := profile
+	lowFPS.FrameRate = 23.976
+	if v := evaluateQualityFloorProfile(lowFPS, floor); v == nil || v.Metric != "fps" {
+		t.Fatalf("evaluateQualityFloorProfile(lowFPS) = %+v, want fps violation", v)
+	}
+
+	lowBitrate := profile
+	lowBitrate.BitrateBPS = 500_000
+	if v := evaluateQualityFloorProfile(lowBitrate, floor); v == nil || v.Metric != "bitrate_bps" {
+		t.Fatalf("evaluateQualityFloorProfile(lowBitrate) = %+v, want bitrate violation", v)
+	}
+
+	unknown := streamProfile{Width: 0, Height: 0, FrameRate: 0, BitrateBPS: 0}
+	if v := evaluateQualityFloorProfile(unknown, floor); v != nil {
+		t.Fatalf("evaluateQualityFloorProfile(unknown metrics) = %+v, want nil", v)
+	}
+
+	if v := evaluateQualityFloorProfile(lowRes, resolvedQualityFloor{}); v != nil {
+		t.Fatalf("evaluateQualityFloorProfile(disabled floor) = %+v, want nil", v)
+	}
+}
+
+func TestEvaluateQualityFloorBitrate(t *testing.T) {
+	floor := resolvedQualityFloor{minBitrateBPS: 1_000_000}
+	if v := evaluateQualityFloorBitrate(2_000_000, floor); v != nil {
+		t.Fatalf("evaluateQualityFloorBitrate(healthy) = %+v, want nil", v)
+	}
+	if v := evaluateQualityFloorBitrate(0, floor); v != nil {
+		t.Fatalf("evaluateQualityFloorBitrate(no estimate) = %+v, want nil", v)
+	}
+	if v := evaluateQualityFloorBitrate(100_000, floor); v == nil || v.Metric != "bitrate_bps" || v.Measured != 100_000 {
+		t.Fatalf("evaluateQualityFloorBitrate(low) = %+v, want bitrate violation", v)
+	}
+	if v := evaluateQualityFloorBitrate(100_000, resolvedQualityFloor{}); v != nil {
+		t.Fatalf("evaluateQualityFloorBitrate(disabled) = %+v, want nil", v)
+	}
+}
+
+func TestResolveQualityFloorChannelOverride(t *testing.T) {
+	base := &SessionManager{
+		cfg: sessionManagerConfig{
+			qualityFloorMinBitrateBPS: 1_000_000,
+			qualityFloorMinResolution: 720,
+			qualityFloorMinFPS:        24,
+		},
+	}
+	resolved := (&sharedRuntimeSession{manager: base}).resolveQualityFloor()
+	if resolved.minBitrateBPS != 1_000_000 || resolved.minResolution != 720 || resolved.minFPS != 24 {
+		t.Fatalf("resolveQualityFloor(global) = %+v", resolved)
+	}
+
+	bitrate := int64(500_000)
+	fps := 30.0
+	zeroRes := 0
+	session := &sharedRuntimeSession{
+		manager: base,
+		channel: channels.Channel{ChannelID: 1, QualityFloor: &channels.QualityFloor{
+			MinBitrateBPS: &bitrate,
+			MinFPS:        &fps,
+			MinResolution: &zeroRes,
+		}},
+	}
+	resolved = session.resolveQualityFloor()
+	if resolved.minBitrateBPS != 500_000 {
+		t.Fatalf("resolveQualityFloor(override) minBitrateBPS = %d, want 500000", resolved.minBitrateBPS)
+	}
+	if resolved.minFPS != 30 {
+		t.Fatalf("resolveQualityFloor(override) minFPS = %v, want 30", resolved.minFPS)
+	}
+	if resolved.minResolution != 0 {
+		t.Fatalf("resolveQualityFloor(override zero disables) minResolution = %d, want 0", resolved.minResolution)
+	}
+	if !isQualityFloorManualRecovery(&manualRecoveryError{reason: qualityFloorRecoveryReason}) {
+		t.Fatal("isQualityFloorManualRecovery(quality_floor) = false, want true")
+	}
+	if isQualityFloorManualRecovery(&manualRecoveryError{reason: "manual_trigger"}) {
+		t.Fatal("isQualityFloorManualRecovery(manual_trigger) = true, want false")
+	}
+	if isQualityFloorManualRecovery(io.EOF) {
+		t.Fatal("isQualityFloorManualRecovery(EOF) = true, want false")
+	}
+}
+
+func TestSessionManagerQualityFloorBitrateTriggersRecovery(t *testing.T) {
+	logs := newTestLogBuffer()
+	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	var hits atomic.Int64
+	trickling := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		payload := bytes.Repeat([]byte("L"), mpegTSPacketSize)
+		for i := 0; i < 4000; i++ {
+			if _, err := w.Write(testVideoAudioStartupFixtureChunk(payload)); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			// ~18KB/s sustained: far below the 10Mbps floor but well above
+			// stall detection thresholds.
+			time.Sleep(10 * time.Millisecond)
+		}
+	}))
+	defer trickling.Close()
+
+	provider := &fakeChannelsProvider{
+		channelsByGuide: map[string]channels.Channel{
+			"101": {ChannelID: 1, GuideNumber: "101", GuideName: "Quality Floor", Enabled: true},
+		},
+		sourcesByID: map[int64][]channels.Source{
+			1: {{
+				SourceID:      10,
+				ChannelID:     1,
+				ItemKey:       "src:quality-floor",
+				StreamURL:     trickling.URL,
+				PriorityIndex: 0,
+				Enabled:       true,
+			}},
+		},
+	}
+
+	manager := NewSessionManager(SessionManagerConfig{
+		Mode:                       "direct",
+		Logger:                     logger,
+		StartupTimeout:             2 * time.Second,
+		FailoverTotalTimeout:       2 * time.Second,
+		MinProbeBytes:              testVideoAudioStartupMinProbeBytes(),
+		BufferChunkBytes:           mpegTSPacketSize,
+		BufferPublishFlushInterval: 10 * time.Millisecond,
+		StallDetect:                time.Second,
+		StallFailoverGrace:         time.Second,
+		StallHardDeadline:          5 * time.Second,
+		StallPolicy:                stallPolicyRestartSame,
+		StallMaxFailoversPerStall:  1,
+		RecoveryFillerEnabled:      true,
+		RecoveryFillerMode:         recoveryFillerModeNull,
+		RecoveryFillerInterval:     30 * time.Millisecond,
+		CycleFailureMinHealth:      300 * time.Millisecond,
+		QualityFloorMinBitrateBPS:  10_000_000,
+		SessionIdleTimeout:         50 * time.Millisecond,
+	}, NewPool(1), provider)
+	if manager == nil {
+		t.Fatal("manager is nil")
+	}
+
+	sub, err := manager.Subscribe(context.Background(), provider.channelsByGuide["101"])
+	if err != nil {
+		t.Fatalf("Subscribe() error = %v", err)
+	}
+	defer sub.Close()
+
+	streamCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	writer := &recordingResponseWriter{
+		onWrite: func(totalBytes int) {
+			if totalBytes >= 400*mpegTSPacketSize {
+				cancel()
+			}
+		},
+	}
+	err = sub.Stream(streamCtx, writer)
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stream() error = %v", err)
+	}
+
+	logText := logs.String()
+	if !strings.Contains(logText, "shared session quality floor violated") {
+		t.Fatalf("quality floor violation log missing: %s", logText)
+	}
+	if !strings.Contains(logText, "metric=bitrate_bps") {
+		t.Fatalf("quality floor violation metric missing: %s", logText)
+	}
+	if !strings.Contains(logText, "recovery_reason=quality_floor") {
+		t.Fatalf("quality_floor recovery reason missing: %s", logText)
+	}
+}
+
+func TestSessionManagerSoftGapKeepsProducerAliveAndSelfRecovers(t *testing.T) {
+	logs := newTestLogBuffer()
+	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	var hits atomic.Int64
+	pausing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		payload := bytes.Repeat([]byte("L"), mpegTSPacketSize)
+		if _, err := w.Write(testVideoAudioStartupFixtureChunk(payload)); err != nil {
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		// Cross the soft threshold but resume comfortably before the hard
+		// failover threshold.
+		time.Sleep(260 * time.Millisecond)
+		for i := 0; i < 80; i++ {
+			if _, err := w.Write(testVideoAudioStartupFixtureChunk(payload)); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(8 * time.Millisecond)
+		}
+	}))
+	defer pausing.Close()
+
+	provider := &fakeChannelsProvider{
+		channelsByGuide: map[string]channels.Channel{
+			"101": {ChannelID: 1, GuideNumber: "101", GuideName: "Soft Gap", Enabled: true},
+		},
+		sourcesByID: map[int64][]channels.Source{
+			1: {{
+				SourceID:      10,
+				ChannelID:     1,
+				ItemKey:       "src:soft-gap",
+				StreamURL:     pausing.URL,
+				PriorityIndex: 0,
+				Enabled:       true,
+			}},
+		},
+	}
+
+	manager := NewSessionManager(SessionManagerConfig{
+		Mode:                       "direct",
+		Logger:                     logger,
+		StartupTimeout:             time.Second,
+		FailoverTotalTimeout:       2 * time.Second,
+		MinProbeBytes:              testVideoAudioStartupMinProbeBytes(),
+		BufferChunkBytes:           mpegTSPacketSize,
+		BufferPublishFlushInterval: 10 * time.Millisecond,
+		StallDetect:                100 * time.Millisecond,
+		StallFailoverGrace:         300 * time.Millisecond,
+		StallHardDeadline:          time.Second,
+		StallPolicy:                stallPolicyRestartSame,
+		StallMaxFailoversPerStall:  1,
+		RecoveryFillerEnabled:      true,
+		RecoveryFillerMode:         recoveryFillerModeNull,
+		RecoveryFillerInterval:     30 * time.Millisecond,
+		SessionIdleTimeout:         50 * time.Millisecond,
+	}, NewPool(1), provider)
+	if manager == nil {
+		t.Fatal("manager is nil")
+	}
+
+	sub, err := manager.Subscribe(context.Background(), provider.channelsByGuide["101"])
+	if err != nil {
+		t.Fatalf("Subscribe() error = %v", err)
+	}
+	defer sub.Close()
+
+	streamCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	writer := &recordingResponseWriter{
+		onWrite: func(totalBytes int) {
+			if totalBytes >= 20*mpegTSPacketSize {
+				cancel()
+			}
+		},
+	}
+	err = sub.Stream(streamCtx, writer)
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stream() error = %v", err)
+	}
+
+	stats := sub.Stats()
+	if got := stats.RecoveryCycle; got != 0 {
+		t.Fatalf("RecoveryCycle = %d, want 0 for a self-recovered soft gap", got)
+	}
+	if got := stats.StallCount; got != 0 {
+		t.Fatalf("StallCount = %d, want 0 because no hard escalation occurred", got)
+	}
+	if got := stats.SoftGapSelfRecoveredCount; got != 1 {
+		t.Fatalf("SoftGapSelfRecoveredCount = %d, want 1", got)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("provider connection count = %d, want the original producer only", got)
+	}
+	provider.mu.Lock()
+	failures := append([]sourceFailureCall(nil), provider.failures...)
+	provider.mu.Unlock()
+	if len(failures) != 0 {
+		t.Fatalf("source failures = %#v, want none for soft self-recovery", failures)
+	}
+	if !containsExactChunk(writer.Chunks(), mpegTSNullPacketChunk(1)) {
+		t.Fatal("subscriber output did not contain null-packet filler during soft gap")
+	}
+	logText := logs.String()
+	if !strings.Contains(logText, "shared session soft gap started") ||
+		!strings.Contains(logText, "shared session soft gap recovered") {
+		t.Fatalf("soft-gap lifecycle logs missing: %s", logText)
+	}
+	if !strings.Contains(logText, "session_id=") ||
+		!strings.Contains(logText, "source_selection_generation=1") {
+		t.Fatalf("soft-gap correlation fields missing: %s", logText)
+	}
+}
+
+func TestSessionManagerSoftGapSustainedStallEscalatesExactlyOnce(t *testing.T) {
+	var hits atomic.Int64
+	stalling := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hit := hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		payload := bytes.Repeat([]byte("S"), mpegTSPacketSize)
+		if _, err := w.Write(testVideoAudioStartupFixtureChunk(payload)); err != nil {
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		if hit == 1 {
+			time.Sleep(700 * time.Millisecond)
+			return
+		}
+		for i := 0; i < 60; i++ {
+			if _, err := w.Write(testVideoAudioStartupFixtureChunk(payload)); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(8 * time.Millisecond)
+		}
+	}))
+	defer stalling.Close()
+
+	provider := &fakeChannelsProvider{
+		channelsByGuide: map[string]channels.Channel{
+			"101": {ChannelID: 1, GuideNumber: "101", GuideName: "Hard Gap", Enabled: true},
+		},
+		sourcesByID: map[int64][]channels.Source{
+			1: {{SourceID: 10, ChannelID: 1, ItemKey: "src:hard-gap", StreamURL: stalling.URL, Enabled: true}},
+		},
+	}
+	manager := NewSessionManager(SessionManagerConfig{
+		Mode:                       "direct",
+		StartupTimeout:             time.Second,
+		FailoverTotalTimeout:       2 * time.Second,
+		MinProbeBytes:              testVideoAudioStartupMinProbeBytes(),
+		BufferChunkBytes:           mpegTSPacketSize,
+		BufferPublishFlushInterval: 10 * time.Millisecond,
+		StallDetect:                80 * time.Millisecond,
+		StallFailoverGrace:         120 * time.Millisecond,
+		StallHardDeadline:          time.Second,
+		StallPolicy:                stallPolicyRestartSame,
+		StallMaxFailoversPerStall:  1,
+		RecoveryFillerEnabled:      true,
+		RecoveryFillerMode:         recoveryFillerModeNull,
+		RecoveryFillerInterval:     25 * time.Millisecond,
+		SessionIdleTimeout:         50 * time.Millisecond,
+	}, NewPool(1), provider)
+
+	sub, err := manager.Subscribe(context.Background(), provider.channelsByGuide["101"])
+	if err != nil {
+		t.Fatalf("Subscribe() error = %v", err)
+	}
+	defer sub.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 1600*time.Millisecond)
+	defer cancel()
+	writer := &recordingResponseWriter{onWrite: func(totalBytes int) {
+		if hits.Load() >= 2 && totalBytes >= 20*mpegTSPacketSize {
+			cancel()
+		}
+	}}
+	err = sub.Stream(ctx, writer)
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	stats := sub.Stats()
+	if got := stats.SoftGapEscalatedCount; got != 1 {
+		t.Fatalf("SoftGapEscalatedCount = %d, want exactly 1", got)
+	}
+	if got := stats.StallCount; got != 1 {
+		t.Fatalf("StallCount = %d, want exactly 1", got)
+	}
+	if got := stats.RecoveryCycle; got != 1 {
+		t.Fatalf("RecoveryCycle = %d, want exactly 1", got)
+	}
+	if got := hits.Load(); got < 2 {
+		t.Fatalf("provider connection count = %d, want recovery restart", got)
+	}
+}
+
+func TestSessionManagerFFmpegReconnectGapHonorsFailoverGrace(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping FFmpeg-backed reconnect integration test in short mode")
+	}
+	realFFmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skipf("ffmpeg is not available: %v", err)
+	}
+
+	tmp := t.TempDir()
+	fixturePath := filepath.Join(tmp, "av-fixture.ts")
+	generateFFmpegAVFixture(t, realFFmpeg, fixturePath)
+	fixture, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("ReadFile(fixture) error = %v", err)
+	}
+	if len(fixture) < testVideoAudioStartupMinProbeBytes() {
+		t.Fatalf("fixture bytes = %d, want >= %d", len(fixture), testVideoAudioStartupMinProbeBytes())
+	}
+
+	for _, tc := range []struct {
+		name              string
+		grace             time.Duration
+		wantRecoveryCycle int64
+	}{
+		{name: "legacy single threshold escalates", grace: 0, wantRecoveryCycle: 1},
+		{name: "grace preserves reconnecting producer", grace: 800 * time.Millisecond, wantRecoveryCycle: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			argsPath := filepath.Join(t.TempDir(), "ffmpeg-args.log")
+			ffmpegPath := writeExecutable(t, filepath.Dir(argsPath), "ffmpeg-record-args.sh", fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+{
+  printf 'BEGIN\n'
+  printf '%%s\n' "$@"
+  printf 'END\n'
+} >> %q
+exec %q "$@"
+`, argsPath, realFFmpeg))
+
+			var (
+				hitsMu   sync.Mutex
+				hitTimes []time.Time
+			)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hitsMu.Lock()
+				hitTimes = append(hitTimes, time.Now().UTC())
+				hit := len(hitTimes)
+				hitsMu.Unlock()
+
+				w.Header().Set("Content-Type", "video/MP2T")
+				w.WriteHeader(http.StatusOK)
+				flusher, _ := w.(http.Flusher)
+				if hit == 1 {
+					if _, err := w.Write(fixture); err != nil {
+						return
+					}
+					if flusher != nil {
+						flusher.Flush()
+					}
+					// Keep the response open beyond rw_timeout. In the grace case
+					// FFmpeg owns the reconnect; in the legacy case the shared
+					// session kills FFmpeg first.
+					select {
+					case <-r.Context().Done():
+					case <-time.After(10 * time.Second):
+					}
+					return
+				}
+
+				ticker := time.NewTicker(30 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					if _, err := w.Write(fixture); err != nil {
+						return
+					}
+					if flusher != nil {
+						flusher.Flush()
+					}
+					select {
+					case <-r.Context().Done():
+						return
+					case <-ticker.C:
+					}
+				}
+			}))
+			defer server.Close()
+
+			provider := &fakeChannelsProvider{
+				channelsByGuide: map[string]channels.Channel{
+					"101": {ChannelID: 1, GuideNumber: "101", GuideName: "FFmpeg Gap", Enabled: true},
+				},
+				sourcesByID: map[int64][]channels.Source{
+					1: {{SourceID: 10, ChannelID: 1, ItemKey: "src:ffmpeg-gap", StreamURL: server.URL, Enabled: true}},
+				},
+			}
+			stderrPassthrough := true
+			manager := NewSessionManager(SessionManagerConfig{
+				Mode:                                 "ffmpeg-transcode",
+				FFmpegPath:                           ffmpegPath,
+				StartupTimeout:                       3 * time.Second,
+				FailoverTotalTimeout:                 3 * time.Second,
+				MinProbeBytes:                        64 * 1024,
+				BufferChunkBytes:                     188 * 7,
+				BufferPublishFlushInterval:           10 * time.Millisecond,
+				StallDetect:                          150 * time.Millisecond,
+				StallFailoverGrace:                   tc.grace,
+				StallHardDeadline:                    2 * time.Second,
+				StallPolicy:                          stallPolicyRestartSame,
+				StallMaxFailoversPerStall:            1,
+				CycleFailureMinHealth:                5 * time.Second,
+				FFmpegRWTimeout:                      250 * time.Millisecond,
+				FFmpegReconnectEnabled:               true,
+				FFmpegReconnectDelayMax:              0,
+				FFmpegReconnectMaxRetries:            1,
+				FFmpegSourceStderrPassthroughEnabled: &stderrPassthrough,
+				RecoveryFillerEnabled:                true,
+				RecoveryFillerMode:                   recoveryFillerModeNull,
+				RecoveryFillerInterval:               30 * time.Millisecond,
+				SessionIdleTimeout:                   50 * time.Millisecond,
+			}, NewPool(1), provider)
+
+			sub, err := manager.Subscribe(context.Background(), provider.channelsByGuide["101"])
+			if err != nil {
+				t.Fatalf("Subscribe() error = %v", err)
+			}
+			defer sub.Close()
+			streamCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			errCh := make(chan error, 1)
+			go func() { errCh <- sub.Stream(streamCtx, &recordingResponseWriter{}) }()
+
+			waitFor(t, 3*time.Second, func() bool {
+				hitsMu.Lock()
+				hits := len(hitTimes)
+				hitsMu.Unlock()
+				stats := sub.Stats()
+				if tc.wantRecoveryCycle == 0 {
+					return hits >= 2 && stats.SoftGapSelfRecoveredCount >= 1
+				}
+				return hits >= 2 && stats.RecoveryCycle >= tc.wantRecoveryCycle
+			})
+
+			stats := sub.Stats()
+			if got := stats.RecoveryCycle; got != tc.wantRecoveryCycle {
+				t.Fatalf("RecoveryCycle = %d, want %d", got, tc.wantRecoveryCycle)
+			}
+			if tc.wantRecoveryCycle == 0 && stats.SourceSelectionGeneration != 1 {
+				t.Fatalf("SourceSelectionGeneration = %d, want 1 for same-producer reconnect", stats.SourceSelectionGeneration)
+			}
+			cancel()
+			select {
+			case streamErr := <-errCh:
+				if streamErr != nil && !errors.Is(streamErr, context.Canceled) && !errors.Is(streamErr, context.DeadlineExceeded) {
+					t.Fatalf("Stream() error = %v", streamErr)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for FFmpeg-backed stream shutdown")
+			}
+
+			args, err := os.ReadFile(argsPath)
+			if err != nil {
+				t.Fatalf("ReadFile(ffmpeg args) error = %v", err)
+			}
+			argsText := string(args)
+			for _, expected := range []string{
+				"-rw_timeout\n250000\n",
+				"-reconnect\n1\n",
+				"-reconnect_max_retries\n1\n",
+				"-reconnect_delay_max\n0\n",
+			} {
+				if !strings.Contains(argsText, expected) {
+					t.Fatalf("recorded FFmpeg args missing %q: %s", expected, argsText)
+				}
+			}
+			hitsMu.Lock()
+			times := append([]time.Time(nil), hitTimes...)
+			hitsMu.Unlock()
+			if len(times) < 2 {
+				t.Fatalf("HTTP request count = %d, want at least 2", len(times))
+			}
+			if gap := times[1].Sub(times[0]); gap <= 0 || gap > 5*time.Second {
+				t.Fatalf("FFmpeg reconnect/restart request gap = %s, want within 5s", gap)
+			}
+		})
+	}
+}
+
+func TestSoftGapLivePublishAndHardTimerHaveExactlyOneWinner(t *testing.T) {
+	for iteration := 0; iteration < 500; iteration++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		session := &sharedRuntimeSession{
+			manager: &SessionManager{cfg: sessionManagerConfig{
+				stallDetect:        50 * time.Millisecond,
+				stallFailoverGrace: time.Second,
+			}},
+			channel: channels.Channel{ChannelID: 1, GuideNumber: "101"},
+			ring:    NewChunkRing(8),
+			ctx:     ctx,
+			cancel:  cancel,
+			subscribers: map[uint64]SubscriberStats{
+				1: {SubscriberID: 1},
+			},
+			startedAt: time.Now().UTC(),
+		}
+		session.softGap = softGapSnapshot{
+			Generation:          1,
+			SelectionGeneration: 1,
+			StartedAt:           time.Now().UTC(),
+			State:               softGapActive,
+			StopHeartbeat:       func(...bool) {},
+		}
+
+		start := make(chan struct{})
+		publishErrCh := make(chan error, 1)
+		escalatedCh := make(chan bool, 1)
+		go func() {
+			<-start
+			publishErrCh <- session.publishLiveChunk(
+				mpegTSNullPacketChunk(1),
+				time.Now().UTC(),
+			)
+		}()
+		go func() {
+			<-start
+			escalatedCh <- session.escalateSoftGap(
+				time.Now().UTC(),
+				"escalated",
+				"boundary_race",
+			)
+		}()
+		close(start)
+		publishErr := <-publishErrCh
+		escalated := <-escalatedCh
+
+		session.softGapMu.Lock()
+		state := session.softGap.State
+		selfRecoveredCount := session.softGap.SelfRecoveredCount
+		escalatedCount := session.softGap.EscalatedCount
+		session.softGapMu.Unlock()
+		ringChunks := len(session.ring.Snapshot())
+
+		switch state {
+		case softGapInactive:
+			if escalated || publishErr != nil {
+				t.Fatalf("iteration %d: live winner got escalated=%t publishErr=%v", iteration, escalated, publishErr)
+			}
+			if selfRecoveredCount != 1 || escalatedCount != 0 || ringChunks != 1 {
+				t.Fatalf(
+					"iteration %d: live winner counts self=%d escalated=%d next_seq=%d",
+					iteration,
+					selfRecoveredCount,
+					escalatedCount,
+					ringChunks,
+				)
+			}
+		case softGapEscalated:
+			if !escalated || !errors.Is(publishErr, errPumpStallDetected) {
+				t.Fatalf("iteration %d: timer winner got escalated=%t publishErr=%v", iteration, escalated, publishErr)
+			}
+			if selfRecoveredCount != 0 || escalatedCount != 1 || ringChunks != 0 {
+				t.Fatalf(
+					"iteration %d: timer winner counts self=%d escalated=%d next_seq=%d",
+					iteration,
+					selfRecoveredCount,
+					escalatedCount,
+					ringChunks,
+				)
+			}
+		default:
+			t.Fatalf("iteration %d: terminal soft-gap state = %d, want inactive or escalated", iteration, state)
+		}
+		cancel()
+	}
+}
+
+func TestSoftGapResumeCutoverDoesNotBlockStatusOrWatchdogReaders(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stopStarted := make(chan struct{})
+	releaseStop := make(chan struct{})
+	var stopOnce sync.Once
+	session := &sharedRuntimeSession{
+		manager: &SessionManager{cfg: sessionManagerConfig{
+			stallDetect:        50 * time.Millisecond,
+			stallFailoverGrace: time.Second,
+		}},
+		channel:   channels.Channel{ChannelID: 1, GuideNumber: "101"},
+		ring:      NewChunkRing(8),
+		ctx:       ctx,
+		cancel:    cancel,
+		startedAt: time.Now().UTC(),
+		subscribers: map[uint64]SubscriberStats{
+			1: {SubscriberID: 1},
+		},
+	}
+	session.softGap = softGapSnapshot{
+		Generation:          1,
+		SelectionGeneration: 1,
+		StartedAt:           time.Now().UTC(),
+		State:               softGapActive,
+		StopHeartbeat: func(...bool) {
+			stopOnce.Do(func() { close(stopStarted) })
+			<-releaseStop
+		},
+	}
+
+	publishErrCh := make(chan error, 1)
+	go func() {
+		publishErrCh <- session.publishLiveChunk(mpegTSNullPacketChunk(1), time.Now().UTC())
+	}()
+	select {
+	case <-stopStarted:
+	case <-time.After(time.Second):
+		t.Fatal("resume cutover did not enter blocking filler drain")
+	}
+
+	statsCh := make(chan SharedSessionStats, 1)
+	go func() { statsCh <- session.stats() }()
+	select {
+	case stats := <-statsCh:
+		if !stats.SoftGapActive {
+			t.Fatal("stats SoftGapActive = false during resume cutover")
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("stats blocked on slow soft-gap resume cutover")
+	}
+
+	phaseCh := make(chan string, 1)
+	go func() { phaseCh <- session.subscriberDisconnectPhase() }()
+	select {
+	case phase := <-phaseCh:
+		if phase != "soft_gap" {
+			t.Fatalf("subscriber disconnect phase = %q, want soft_gap", phase)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("subscriberDisconnectPhase blocked on slow soft-gap resume cutover")
+	}
+
+	graceCh := make(chan bool, 1)
+	go func() { graceCh <- session.softGapGraceExpired(time.Now().UTC()) }()
+	select {
+	case expired := <-graceCh:
+		if expired {
+			t.Fatal("softGapGraceExpired = true while live cutover owns resuming state")
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("softGapGraceExpired blocked on slow soft-gap resume cutover")
+	}
+
+	close(releaseStop)
+	select {
+	case err := <-publishErrCh:
+		if err != nil {
+			t.Fatalf("publishLiveChunk() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("resume cutover did not complete after filler drain release")
+	}
+	if got := session.currentSoftGapStatus().SelfRecoveredCount; got != 1 {
+		t.Fatalf("SelfRecoveredCount = %d, want 1", got)
+	}
+}
+
+func TestSoftGapResumeOwnershipLossAlwaysReleasesWaiters(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var logs bytes.Buffer
+	stopStarted := make(chan struct{})
+	releaseStop := make(chan struct{})
+	session := &sharedRuntimeSession{
+		manager: &SessionManager{
+			cfg: sessionManagerConfig{
+				stallDetect:        50 * time.Millisecond,
+				stallFailoverGrace: time.Second,
+			},
+			logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		},
+		channel:   channels.Channel{ChannelID: 1, GuideNumber: "101"},
+		ring:      NewChunkRing(8),
+		ctx:       ctx,
+		cancel:    cancel,
+		startedAt: time.Now().UTC(),
+	}
+	session.softGap = softGapSnapshot{
+		Generation:          1,
+		SelectionGeneration: 1,
+		StartedAt:           time.Now().UTC(),
+		State:               softGapActive,
+		StopHeartbeat: func(...bool) {
+			close(stopStarted)
+			<-releaseStop
+		},
+	}
+
+	publishErrCh := make(chan error, 1)
+	go func() {
+		publishErrCh <- session.publishLiveChunk(mpegTSNullPacketChunk(1), time.Now().UTC())
+	}()
+	select {
+	case <-stopStarted:
+	case <-time.After(time.Second):
+		t.Fatal("resume owner did not enter filler drain")
+	}
+
+	session.softGapMu.Lock()
+	resume := session.softGap.Resume
+	if session.softGap.State != softGapResuming || resume == nil {
+		session.softGapMu.Unlock()
+		t.Fatalf("soft gap resume state = (%d, %p), want resuming with signal", session.softGap.State, resume)
+	}
+	session.softGapMu.Unlock()
+
+	waiterStarted := make(chan struct{})
+	waiterDone := make(chan struct{})
+	go func() {
+		close(waiterStarted)
+		<-resume.done
+		close(waiterDone)
+	}()
+	<-waiterStarted
+
+	// Simulate a future invalid state-machine transition after ownership was
+	// published. The owner guard must report the invariant violation and still
+	// complete its original signal rather than leaking every waiter.
+	session.softGapMu.Lock()
+	session.softGap.Generation++
+	session.softGap.State = softGapInactive
+	session.softGap.Resume = nil
+	session.publishSoftGapStatusLocked()
+	session.softGapMu.Unlock()
+	close(releaseStop)
+
+	select {
+	case err := <-publishErrCh:
+		if err != nil {
+			t.Fatalf("publishLiveChunk() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("resume owner hung after ownership mismatch")
+	}
+	select {
+	case <-waiterDone:
+	case <-time.After(time.Second):
+		t.Fatal("resume ownership mismatch left waiter blocked")
+	}
+	if !strings.Contains(logs.String(), "soft gap resume ownership invariant violated") {
+		t.Fatalf("ownership mismatch log missing: %s", logs.String())
+	}
+}
+
+func TestStopSoftGapResumeOwnershipLossAlwaysReleasesWaiters(t *testing.T) {
+	var logs bytes.Buffer
+	stopStarted := make(chan struct{})
+	releaseStop := make(chan struct{})
+	session := &sharedRuntimeSession{
+		manager: &SessionManager{logger: slog.New(slog.NewTextHandler(&logs, nil))},
+		channel: channels.Channel{ChannelID: 1, GuideNumber: "101"},
+	}
+	session.softGap = softGapSnapshot{
+		Generation: 1,
+		StartedAt:  time.Now().UTC(),
+		State:      softGapActive,
+		StopHeartbeat: func(...bool) {
+			close(stopStarted)
+			<-releaseStop
+		},
+	}
+
+	resultCh := make(chan bool, 1)
+	go func() {
+		resultCh <- session.stopSoftGapWithoutRecovery("ended", "test")
+	}()
+	select {
+	case <-stopStarted:
+	case <-time.After(time.Second):
+		t.Fatal("stop owner did not enter filler drain")
+	}
+
+	session.softGapMu.Lock()
+	resume := session.softGap.Resume
+	if session.softGap.State != softGapResuming || resume == nil {
+		session.softGapMu.Unlock()
+		t.Fatal("stop owner did not publish a resume signal")
+	}
+	session.softGap.Generation++
+	session.softGap.State = softGapInactive
+	session.softGap.Resume = nil
+	session.publishSoftGapStatusLocked()
+	session.softGapMu.Unlock()
+
+	waiterDone := make(chan struct{})
+	go func() {
+		<-resume.done
+		close(waiterDone)
+	}()
+	close(releaseStop)
+	select {
+	case stopped := <-resultCh:
+		if stopped {
+			t.Fatal("stopSoftGapWithoutRecovery() = true after ownership mismatch, want false")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stop owner hung after ownership mismatch")
+	}
+	select {
+	case <-waiterDone:
+	case <-time.After(time.Second):
+		t.Fatal("stop ownership mismatch left waiter blocked")
+	}
+	if logText := logs.String(); !strings.Contains(logText, "owner=stop_without_recovery") {
+		t.Fatalf("stop ownership mismatch log missing owner: %s", logText)
+	}
+}
+
+func TestNewSessionPublishesInitialSoftGapStatusView(t *testing.T) {
+	manager := NewSessionManager(
+		SessionManagerConfig{Mode: "direct"},
+		NewPool(1),
+		&fakeChannelsProvider{},
+	)
+	if manager == nil {
+		t.Fatal("NewSessionManager() = nil")
+	}
+	session := manager.newSession(channels.Channel{ChannelID: 1, GuideNumber: "101"}, nil)
+	if session == nil {
+		t.Fatal("newSession() = nil")
+	}
+	view := session.softGapView.Load()
+	if view == nil {
+		t.Fatal("new session softGapView = nil, want initial inactive snapshot")
+	}
+	if view.State != softGapInactive || view.Generation != 0 {
+		t.Fatalf("initial soft-gap status = %#v, want inactive generation zero", *view)
+	}
+
+	session.cancel()
+	select {
+	case <-session.sourceHealthPersistDone:
+	case <-time.After(time.Second):
+		t.Fatal("source-health persistence worker did not stop")
+	}
+}
+
+func TestSoftGapEndedOutcomeUsesEndedLogWording(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	now := time.Now().UTC()
+	session := &sharedRuntimeSession{
+		manager:   &SessionManager{cfg: sessionManagerConfig{}, logger: logger},
+		channel:   channels.Channel{ChannelID: 1, GuideNumber: "101"},
+		startedAt: now.Add(-time.Minute),
+	}
+	session.recordSoftGapOutcome(softGapSnapshot{
+		Generation:          1,
+		SelectionGeneration: 1,
+		StartedAt:           now.Add(-time.Second),
+		EscalationReason:    "source_ended_during_grace",
+	}, "ended", now)
+
+	logText := logs.String()
+	if !strings.Contains(logText, "shared session soft gap ended") {
+		t.Fatalf("ended soft-gap log missing ended wording: %s", logText)
+	}
+	if strings.Contains(logText, "shared session soft gap escalated") {
+		t.Fatalf("ended soft-gap log retained escalated wording: %s", logText)
+	}
+}
+
+func startSoftGapRunCycleTestSession(
+	t *testing.T,
+	fillerEnabled bool,
+) (*sharedRuntimeSession, *io.PipeWriter, context.CancelFunc, <-chan runCycleResult) {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	reader, writer := io.Pipe()
+	session := &sharedRuntimeSession{
+		manager: &SessionManager{cfg: sessionManagerConfig{
+			stallDetect:            50 * time.Millisecond,
+			stallFailoverGrace:     500 * time.Millisecond,
+			recoveryFillerEnabled:  fillerEnabled,
+			recoveryFillerMode:     recoveryFillerModeNull,
+			recoveryFillerInterval: 10 * time.Millisecond,
+		}},
+		channel:          channels.Channel{ChannelID: 1, GuideNumber: "101", GuideName: "Soft Gap Boundary"},
+		ring:             NewChunkRing(128),
+		ctx:              ctx,
+		cancel:           cancel,
+		startedAt:        time.Now().UTC(),
+		manualRecoveryCh: make(chan string, 1),
+		subscribers: map[uint64]SubscriberStats{
+			1: {SubscriberID: 1},
+		},
+	}
+	session.publisher = &sessionChunkPublisher{session: session}
+	session.pump = NewPump(
+		PumpConfig{
+			ChunkBytes:           mpegTSPacketSize,
+			PublishFlushInterval: 5 * time.Millisecond,
+		},
+		session.chunkPublisher(),
+	)
+
+	resultCh := make(chan runCycleResult, 1)
+	go func() {
+		err, stall := session.runCycle(reader)
+		resultCh <- runCycleResult{err: err, stall: stall}
+	}()
+	if _, err := writer.Write(mpegTSNullPacketChunk(1)); err != nil {
+		cancel()
+		t.Fatalf("write initial live packet: %v", err)
+	}
+	waitFor(t, time.Second, func() bool {
+		session.softGapMu.Lock()
+		defer session.softGapMu.Unlock()
+		return session.softGap.State == softGapActive
+	})
+	return session, writer, cancel, resultCh
+}
+
+func softGapSnapshotForTest(session *sharedRuntimeSession) softGapSnapshot {
+	if session == nil {
+		return softGapSnapshot{}
+	}
+	session.softGapMu.Lock()
+	defer session.softGapMu.Unlock()
+	return session.softGap
+}
+
+func TestSoftGapSourceEOFBypassesGrace(t *testing.T) {
+	session, writer, cancel, resultCh := startSoftGapRunCycleTestSession(t, true)
+	defer cancel()
+	startedAt := time.Now()
+	if err := writer.Close(); err != nil {
+		t.Fatalf("writer.Close() error = %v", err)
+	}
+	result := waitForRunCycleResult(t, resultCh)
+	if result.stall {
+		t.Fatal("runCycle() stall = true for source EOF, want false")
+	}
+	if !errors.Is(result.err, io.EOF) {
+		t.Fatalf("runCycle() error = %v, want EOF", result.err)
+	}
+	if elapsed := time.Since(startedAt); elapsed >= session.manager.cfg.stallFailoverGrace {
+		t.Fatalf("EOF handoff took %s, want less than %s grace", elapsed, session.manager.cfg.stallFailoverGrace)
+	}
+	snapshot := softGapSnapshotForTest(session)
+	if snapshot.State != softGapEscalated || snapshot.EndedCount != 1 || snapshot.EscalatedCount != 0 {
+		t.Fatalf("EOF soft-gap state = %#v, want one ended gap awaiting hard recovery", snapshot)
+	}
+	if got := atomic.LoadInt64(&session.stallCount); got != 0 {
+		t.Fatalf("stallCount = %d after EOF, want 0", got)
+	}
+	session.stopSoftGapForSessionEnd()
+}
+
+func TestSoftGapManualRecoveryBypassesGraceWithoutSourceFailureClassification(t *testing.T) {
+	session, writer, cancel, resultCh := startSoftGapRunCycleTestSession(t, true)
+	defer cancel()
+	defer writer.Close()
+
+	startedAt := time.Now()
+	session.manualRecoveryCh <- "ui_manual_soft_gap"
+	waitFor(t, time.Second, func() bool {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		return session.manualRecoveryInProgress
+	})
+	// Unblock the pipe reader after the manual branch cancels the pump. The
+	// coordinator rejects this packet because manual recovery already owns the
+	// hard transition.
+	_, _ = writer.Write(mpegTSNullPacketChunk(1))
+	result := waitForRunCycleResult(t, resultCh)
+	if !result.stall {
+		t.Fatal("runCycle() stall = false for manual recovery, want hard-transition semantics")
+	}
+	reason, ok := manualRecoveryReason(result.err)
+	if !ok || reason != "ui_manual_soft_gap" {
+		t.Fatalf("runCycle() error = %v, want ui_manual_soft_gap manual recovery", result.err)
+	}
+	if elapsed := time.Since(startedAt); elapsed >= session.manager.cfg.stallFailoverGrace {
+		t.Fatalf("manual recovery handoff took %s, want less than %s grace", elapsed, session.manager.cfg.stallFailoverGrace)
+	}
+	snapshot := softGapSnapshotForTest(session)
+	if snapshot.State != softGapEscalated || snapshot.EndedCount != 1 || snapshot.EscalatedCount != 0 {
+		t.Fatalf("manual soft-gap state = %#v, want one ended gap awaiting hard recovery", snapshot)
+	}
+	if got := atomic.LoadInt64(&session.stallCount); got != 1 {
+		t.Fatalf("stallCount = %d after manual recovery, want existing synthetic count 1", got)
+	}
+	if got := probationFailureOutcome(result.err, result.stall); got != "canceled" {
+		t.Fatalf("manual probation outcome = %q, want canceled", got)
+	}
+	session.stopSoftGapForSessionEnd()
+}
+
+func TestSoftGapStopsWithoutRecoveryWhenSubscriberCountDropsToZero(t *testing.T) {
+	session, writer, cancel, resultCh := startSoftGapRunCycleTestSession(t, true)
+	session.mu.Lock()
+	delete(session.subscribers, 1)
+	session.mu.Unlock()
+	waitFor(t, time.Second, func() bool {
+		snapshot := softGapSnapshotForTest(session)
+		return snapshot.State == softGapInactive && snapshot.EndedCount == 1
+	})
+	if got := atomic.LoadInt64(&session.stallCount); got != 0 {
+		t.Fatalf("stallCount = %d after idle soft-gap stop, want 0", got)
+	}
+	cancel()
+	_ = writer.Close()
+	result := waitForRunCycleResult(t, resultCh)
+	if result.err != nil || result.stall {
+		t.Fatalf("runCycle() after idle cancellation = (%v, %t), want (nil, false)", result.err, result.stall)
+	}
+}
+
+func TestSoftGapGraceStillSelfRecoversWhenFillerDisabled(t *testing.T) {
+	session, writer, cancel, resultCh := startSoftGapRunCycleTestSession(t, false)
+	if _, err := writer.Write(mpegTSNullPacketChunk(1)); err != nil {
+		cancel()
+		t.Fatalf("write resumed live packet: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for softGapSnapshotForTest(session).SelfRecoveredCount != 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	snapshot := softGapSnapshotForTest(session)
+	if snapshot.SelfRecoveredCount != 1 {
+		t.Fatalf(
+			"soft gap did not self-recover: state=%d snapshot=%#v pump=%#v ring_chunks=%d",
+			snapshot.State,
+			snapshot,
+			session.pump.Stats(),
+			len(session.ring.Snapshot()),
+		)
+	}
+	if snapshot.EscalatedCount != 0 || atomic.LoadInt64(&session.stallCount) != 0 {
+		t.Fatalf("filler-disabled self-recovery state = %#v stall_count=%d", snapshot, atomic.LoadInt64(&session.stallCount))
+	}
+	cancel()
+	_ = writer.Close()
+	result := waitForRunCycleResult(t, resultCh)
+	if result.err != nil || result.stall {
+		t.Fatalf("runCycle() after filler-disabled cancellation = (%v, %t), want (nil, false)", result.err, result.stall)
+	}
+}
+
+func generateFFmpegAVFixture(t *testing.T, ffmpegPath, outputPath string) {
+	t.Helper()
+	cmd := exec.Command(
+		ffmpegPath,
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+		"-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000",
+		"-t", "3",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "10", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-b:a", "96k",
+		"-f", "mpegts", outputPath,
+	)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate FFmpeg AV fixture: %v: %s", err, output)
+	}
+}
+
+func TestSessionManagerSourceProbationPersistsEarlyFailureWithoutSuccessReset(t *testing.T) {
+	earlyEOF := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		if _, err := w.Write(testVideoAudioStartupFixtureText("E")); err != nil {
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		time.Sleep(90 * time.Millisecond)
+	}))
+	defer earlyEOF.Close()
+
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		for i := 0; i < 120; i++ {
+			chunk := []byte("H")
+			if i == 0 {
+				chunk = testVideoAudioStartupFixtureText("H")
+			}
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(8 * time.Millisecond)
+		}
+	}))
+	defer healthy.Close()
+
+	provider := &fakeChannelsProvider{
+		channelsByGuide: map[string]channels.Channel{
+			"101": {ChannelID: 1, GuideNumber: "101", GuideName: "Probation", Enabled: true},
+		},
+		sourcesByID: map[int64][]channels.Source{
+			1: {
+				{SourceID: 10, ChannelID: 1, ItemKey: "src:early-eof", StreamURL: earlyEOF.URL, PriorityIndex: 0, Enabled: true},
+				{SourceID: 11, ChannelID: 1, ItemKey: "src:healthy", StreamURL: healthy.URL, PriorityIndex: 1, Enabled: true},
+			},
+		},
+	}
+	manager := NewSessionManager(SessionManagerConfig{
+		Mode:                       "direct",
+		StartupTimeout:             time.Second,
+		FailoverTotalTimeout:       2 * time.Second,
+		MinProbeBytes:              testVideoAudioStartupMinProbeBytes(),
+		BufferChunkBytes:           1,
+		BufferPublishFlushInterval: 10 * time.Millisecond,
+		StallDetect:                500 * time.Millisecond,
+		StallFailoverGrace:         300 * time.Millisecond,
+		StallHardDeadline:          2 * time.Second,
+		StallPolicy:                stallPolicyFailoverSource,
+		StallMaxFailoversPerStall:  1,
+		CycleFailureMinHealth:      250 * time.Millisecond,
+		SessionIdleTimeout:         50 * time.Millisecond,
+	}, NewPool(1), provider)
+
+	sub, err := manager.Subscribe(context.Background(), provider.channelsByGuide["101"])
+	if err != nil {
+		t.Fatalf("Subscribe() error = %v", err)
+	}
+	defer sub.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	err = sub.Stream(ctx, &recordingResponseWriter{onWrite: func(totalBytes int) {
+		if totalBytes >= 900 {
+			cancel()
+		}
+	}})
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stream() error = %v", err)
+	}
+
+	waitFor(t, time.Second, func() bool {
+		provider.mu.Lock()
+		defer provider.mu.Unlock()
+		return hasFailureReason(provider.failures, 10, "startup_passed_unstable_eof")
+	})
+	provider.mu.Lock()
+	successes := append([]int64(nil), provider.successes...)
+	provider.mu.Unlock()
+	if containsInt64(successes, 10) {
+		t.Fatalf("successes = %#v, early-failing source 10 must not receive a success reset", successes)
+	}
+}
+
+func TestSourceProbationCleanIdleCompletionClearsShortSessionHealth(t *testing.T) {
+	newSession := func(t *testing.T, healthyFor time.Duration) (*sharedRuntimeSession, *fakeChannelsProvider, context.CancelFunc) {
+		t.Helper()
+		provider := &fakeChannelsProvider{}
+		manager := NewSessionManager(SessionManagerConfig{
+			Mode:                     "direct",
+			CycleFailureMinHealth:    20 * time.Second,
+			SessionIdleTimeout:       5 * time.Second,
+			StallDetect:              4 * time.Second,
+			SourceHealthDrainTimeout: 250 * time.Millisecond,
+		}, NewPool(1), provider)
+		ctx, cancel := context.WithCancel(context.Background())
+		now := time.Now().UTC()
+		pump := NewPump(PumpConfig{ChunkBytes: mpegTSPacketSize}, NewChunkRing(8))
+		pump.mu.Lock()
+		pump.stats = PumpStats{
+			LastByteReadAt:  now,
+			LastPublishAt:   now,
+			BytesRead:       mpegTSPacketSize,
+			BytesPublished:  mpegTSPacketSize,
+			ChunksPublished: 1,
+		}
+		pump.mu.Unlock()
+		session := &sharedRuntimeSession{
+			manager:                     manager,
+			channel:                     channels.Channel{ChannelID: 1, GuideNumber: "101"},
+			pump:                        pump,
+			ctx:                         ctx,
+			cancel:                      cancel,
+			subscribers:                 map[uint64]SubscriberStats{},
+			idleToken:                   7,
+			sourceID:                    10,
+			sourceSelectionGeneration:   1,
+			sourceProbationGeneration:   1,
+			sourceProbationStartedAt:    now.Add(-healthyFor),
+			sourceProbationHealthySince: now.Add(-healthyFor),
+			sourceProbationOutcome:      "probationary",
+			historyCurrentSourceIdx:     0,
+			historySources: []SharedSessionSourceHistory{{
+				SelectionGeneration: 1,
+				ProbationStartedAt:  now.Add(-healthyFor),
+				ProbationOutcome:    "probationary",
+				SourceID:            10,
+			}},
+		}
+		return session, provider, cancel
+	}
+
+	t.Run("records success after clean idle threshold", func(t *testing.T) {
+		session, provider, cancel := newSession(t, 11*time.Second)
+		defer cancel()
+		if threshold := session.cleanIdleProbationMinHealth(); threshold != 10*time.Second {
+			t.Fatalf("clean idle probation threshold = %s, want 10s half-health floor", threshold)
+		}
+		if !session.completeSourceProbationOnCleanIdle(7, time.Now().UTC()) {
+			t.Fatal("completeSourceProbationOnCleanIdle() = false, want true")
+		}
+		session.mu.Lock()
+		outcome := session.sourceProbationOutcome
+		completed := session.sourceProbationCompleted
+		session.mu.Unlock()
+		if !completed || outcome != "clean_idle" {
+			t.Fatalf("probation completion = (%t, %q), want (true, clean_idle)", completed, outcome)
+		}
+		if successes := provider.sourceSuccesses(); !reflect.DeepEqual(successes, []int64{10}) {
+			t.Fatalf("source successes = %#v, want [10]", successes)
+		}
+	})
+
+	t.Run("retains probation below clean idle threshold", func(t *testing.T) {
+		session, provider, cancel := newSession(t, 9*time.Second)
+		defer cancel()
+		if session.completeSourceProbationOnCleanIdle(7, time.Now().UTC()) {
+			t.Fatal("completeSourceProbationOnCleanIdle() = true below threshold")
+		}
+		if successes := provider.sourceSuccesses(); len(successes) != 0 {
+			t.Fatalf("source successes = %#v, want none", successes)
+		}
+	})
+}
+
+func TestCleanIdleProbationMinHealthUsesHalfHealthFloor(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		minHealth time.Duration
+		idle      time.Duration
+		want      time.Duration
+	}{
+		{name: "short default idle", minHealth: 20 * time.Second, idle: 5 * time.Second, want: 10 * time.Second},
+		{name: "longer idle", minHealth: 20 * time.Second, idle: 15 * time.Second, want: 15 * time.Second},
+		{name: "idle beyond probation", minHealth: 20 * time.Second, idle: 30 * time.Second, want: 20 * time.Second},
+		{name: "disabled idle", minHealth: 20 * time.Second, idle: 0, want: 20 * time.Second},
+		{name: "odd duration rounds up", minHealth: 5 * time.Nanosecond, idle: time.Nanosecond, want: 3 * time.Nanosecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := &sharedRuntimeSession{manager: &SessionManager{cfg: sessionManagerConfig{
+				cycleFailureMinHealth: tc.minHealth,
+				sessionIdleTimeout:    tc.idle,
+			}}}
+			if got := session.cleanIdleProbationMinHealth(); got != tc.want {
+				t.Fatalf("cleanIdleProbationMinHealth() = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSourceStartupAttemptIDsDoNotPredictSelectionGeneration(t *testing.T) {
+	t.Parallel()
+
+	session := &sharedRuntimeSession{sourceSelectionGeneration: 4}
+	if got := session.nextSourceStartupAttemptID(); got != 1 {
+		t.Fatalf("first startup attempt ID = %d, want 1", got)
+	}
+	if got := session.nextSourceStartupAttemptID(); got != 2 {
+		t.Fatalf("second startup attempt ID = %d, want 2", got)
+	}
+	session.mu.Lock()
+	selectionGeneration := session.sourceSelectionGeneration
+	session.mu.Unlock()
+	if selectionGeneration != 4 {
+		t.Fatalf("source selection generation = %d after failed-attempt correlation, want unchanged 4", selectionGeneration)
+	}
+}
+
+func TestSessionManagerSourceProbationGraduatesExactlyOnce(t *testing.T) {
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		for i := 0; i < 180; i++ {
+			chunk := []byte("G")
+			if i == 0 {
+				chunk = testVideoAudioStartupFixtureText("G")
+			}
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}))
+	defer healthy.Close()
+
+	provider := &fakeChannelsProvider{
+		channelsByGuide: map[string]channels.Channel{
+			"101": {ChannelID: 1, GuideNumber: "101", GuideName: "Graduation", Enabled: true},
+		},
+		sourcesByID: map[int64][]channels.Source{
+			1: {{SourceID: 10, ChannelID: 1, ItemKey: "src:graduates", StreamURL: healthy.URL, Enabled: true}},
+		},
+	}
+	manager := NewSessionManager(SessionManagerConfig{
+		Mode:                       "direct",
+		StartupTimeout:             time.Second,
+		FailoverTotalTimeout:       time.Second,
+		MinProbeBytes:              testVideoAudioStartupMinProbeBytes(),
+		BufferChunkBytes:           1,
+		BufferPublishFlushInterval: 10 * time.Millisecond,
+		StallDetect:                200 * time.Millisecond,
+		StallFailoverGrace:         200 * time.Millisecond,
+		StallHardDeadline:          time.Second,
+		CycleFailureMinHealth:      150 * time.Millisecond,
+		SessionIdleTimeout:         50 * time.Millisecond,
+	}, NewPool(1), provider)
+
+	sub, err := manager.Subscribe(context.Background(), provider.channelsByGuide["101"])
+	if err != nil {
+		t.Fatalf("Subscribe() error = %v", err)
+	}
+	defer sub.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- sub.Stream(ctx, &recordingResponseWriter{}) }()
+
+	waitFor(t, time.Second, func() bool {
+		provider.mu.Lock()
+		defer provider.mu.Unlock()
+		return countInt64(provider.successes, 10) == 1
+	})
+	time.Sleep(250 * time.Millisecond)
+	provider.mu.Lock()
+	successCount := countInt64(provider.successes, 10)
+	failureCount := len(provider.failures)
+	provider.mu.Unlock()
+	if successCount != 1 {
+		t.Fatalf("source success count = %d, want exactly 1", successCount)
+	}
+	if failureCount != 0 {
+		t.Fatalf("source failure count = %d, want 0", failureCount)
+	}
+	stats := sub.Stats()
+	if stats.SourceProbationOutcome != "graduated" || stats.SourceProbationary {
+		t.Fatalf("probation stats = outcome:%q active:%t, want graduated/inactive", stats.SourceProbationOutcome, stats.SourceProbationary)
+	}
+	cancel()
+	select {
+	case streamErr := <-errCh:
+		if streamErr != nil && !errors.Is(streamErr, context.Canceled) && !errors.Is(streamErr, context.DeadlineExceeded) {
+			t.Fatalf("Stream() error = %v", streamErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for stream shutdown")
+	}
+}
+
+func countInt64(values []int64, target int64) int {
+	count := 0
+	for _, value := range values {
+		if value == target {
+			count++
+		}
+	}
+	return count
+}
+
 func TestSessionManagerSourceEOFRecoverySingleCandidateIsPacedAndCoalesced(t *testing.T) {
 	logs := newTestLogBuffer()
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -5779,6 +7418,139 @@ func TestSharedSessionRecoveryHeartbeatPSIModePublishesPATPMT(t *testing.T) {
 		}
 		return false
 	})
+}
+
+func newGraceTierTestSession(t *testing.T, graceMode, fullMode string) (*sharedRuntimeSession, *ChunkRing) {
+	t.Helper()
+	ring := NewChunkRing(64)
+	session := &sharedRuntimeSession{
+		manager: &SessionManager{
+			cfg: sessionManagerConfig{
+				recoveryFillerEnabled:   true,
+				recoveryFillerMode:      fullMode,
+				recoveryFillerGraceMode: graceMode,
+				recoveryFillerInterval:  20 * time.Millisecond,
+				stallDetect:             40 * time.Millisecond,
+				stallFailoverGrace:      300 * time.Millisecond,
+			},
+		},
+		ring: ring,
+		ctx:  context.Background(),
+	}
+	session.subscribers = map[uint64]SubscriberStats{
+		1: {
+			SubscriberID: 1,
+			ClientAddr:   "127.0.0.1:12345",
+			StartedAt:    time.Now().UTC(),
+		},
+	}
+	return session, ring
+}
+
+func ringContainsExactChunk(ring *ChunkRing, want []byte) bool {
+	for _, chunk := range ring.Snapshot() {
+		if bytes.Equal(chunk.Data, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func ringContainsBoundaryChunk(ring *ChunkRing) bool {
+	for _, chunk := range ring.Snapshot() {
+		if isRecoveryTransitionBoundaryChunk(chunk.Data) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSharedSessionGraceTierPublishesNeutralFillerWithoutBoundaries(t *testing.T) {
+	session, ring := newGraceTierTestSession(t, recoveryFillerModeNull, recoveryFillerModePSI)
+
+	started, escalated := session.beginSoftGap(time.Now().Add(-100*time.Millisecond), time.Now(), time.Now().Add(-100*time.Millisecond))
+	if !started || escalated {
+		t.Fatalf("beginSoftGap() = (%v, %v), want (started, not escalated)", started, escalated)
+	}
+	if !session.softGap.HeartbeatGraceMode {
+		t.Fatal("softGap.HeartbeatGraceMode = false, want grace tier active")
+	}
+
+	waitFor(t, 500*time.Millisecond, func() bool {
+		return ringContainsExactChunk(ring, mpegTSNullPacketChunk(1))
+	})
+	if ringContainsBoundaryChunk(ring) {
+		t.Fatal("grace tier published a transition boundary, want decoder-neutral filler only")
+	}
+
+	session.stopSoftGapForSessionEnd()
+	time.Sleep(60 * time.Millisecond)
+	if ringContainsBoundaryChunk(ring) {
+		t.Fatal("grace tier stop published a keepalive_to_live boundary")
+	}
+}
+
+func TestSharedSessionGraceTierPromotesToFullFillerOnEscalation(t *testing.T) {
+	session, ring := newGraceTierTestSession(t, recoveryFillerModeNull, recoveryFillerModePSI)
+
+	started, _ := session.beginSoftGap(time.Now().Add(-100*time.Millisecond), time.Now(), time.Now().Add(-100*time.Millisecond))
+	if !started {
+		t.Fatal("beginSoftGap() did not start")
+	}
+
+	waitFor(t, 500*time.Millisecond, func() bool {
+		return ringContainsExactChunk(ring, mpegTSNullPacketChunk(1))
+	})
+	if ringContainsBoundaryChunk(ring) {
+		t.Fatal("grace tier published a boundary before escalation")
+	}
+
+	if !session.escalateSoftGap(time.Now().UTC(), "escalated", "stall_failover_grace_expired") {
+		t.Fatal("escalateSoftGap() = false, want escalation")
+	}
+	if session.softGap.HeartbeatGraceMode {
+		t.Fatal("softGap.HeartbeatGraceMode still true after escalation")
+	}
+
+	waitFor(t, 500*time.Millisecond, func() bool {
+		hasBoundary := ringContainsBoundaryChunk(ring)
+		hasPSI := false
+		for _, chunk := range ring.Snapshot() {
+			if isPSIHeartbeatChunk(chunk.Data) {
+				hasPSI = true
+				break
+			}
+		}
+		return hasBoundary && hasPSI
+	})
+
+	session.stopSoftGapForSessionEnd()
+}
+
+func TestSharedSessionGraceTierSelfRecoveryEmitsNoBoundary(t *testing.T) {
+	session, ring := newGraceTierTestSession(t, recoveryFillerModeNull, recoveryFillerModePSI)
+
+	started, _ := session.beginSoftGap(time.Now().Add(-100*time.Millisecond), time.Now(), time.Now().Add(-100*time.Millisecond))
+	if !started {
+		t.Fatal("beginSoftGap() did not start")
+	}
+
+	waitFor(t, 500*time.Millisecond, func() bool {
+		return ringContainsExactChunk(ring, mpegTSNullPacketChunk(1))
+	})
+
+	// Simulate live resumption through the normal publish path, which drains
+	// the grace heartbeat and would normally emit keepalive_to_live.
+	live := mpegTSNullPacketChunk(1)
+	if err := session.publishLiveChunk(live, time.Now().UTC()); err != nil {
+		t.Fatalf("publishLiveChunk() error = %v", err)
+	}
+	if got := session.currentSoftGapStatus().SelfRecoveredCount; got != 1 {
+		t.Fatalf("SelfRecoveredCount = %d, want 1", got)
+	}
+	if ringContainsBoundaryChunk(ring) {
+		t.Fatal("self-recovery after grace tier emitted a transition boundary")
+	}
 }
 
 func TestSharedSessionRecoveryHeartbeatTransitionBoundarySignals(t *testing.T) {
@@ -6198,6 +7970,86 @@ func TestSharedSessionRecoveryHeartbeatSlateAVFallbackIncludesProducerExitDetail
 	}
 }
 
+func TestRunRecoverySlateAVKeepaliveCancelClosesReaderOnce(t *testing.T) {
+	resetCloseWithTimeoutStatsForTest()
+	t.Cleanup(resetCloseWithTimeoutStatsForTest)
+
+	logs := newTestLogBuffer()
+	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	reader := newTestRecoveryFillerBlockingReader()
+	t.Cleanup(reader.release)
+
+	session := &sharedRuntimeSession{
+		manager: &SessionManager{
+			cfg: sessionManagerConfig{
+				logger: logger,
+				recoverySlateAVFactory: func(slateAVFillerConfig) (Producer, error) {
+					return &testRecoveryFillerBlockingProducer{reader: reader}, nil
+				},
+			},
+			logger: logger,
+		},
+		ring: NewChunkRing(16),
+		channel: channels.Channel{
+			ChannelID:   57,
+			GuideNumber: "157",
+		},
+	}
+	session.subscribers = map[uint64]SubscriberStats{
+		1: {SubscriberID: 1},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- session.runRecoverySlateAVKeepalive(ctx)
+	}()
+
+	select {
+	case <-reader.readStartedCh:
+	case <-time.After(time.Second):
+		t.Fatal("recovery slate AV keepalive did not start reading within 1s")
+	}
+
+	cancel()
+
+	select {
+	case <-reader.closeStartedCh:
+	case <-time.After(time.Second):
+		t.Fatal("recovery slate AV keepalive did not start closing within 1s")
+	}
+
+	reader.release()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("runRecoverySlateAVKeepalive() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runRecoverySlateAVKeepalive() did not return within 1s after cancel")
+	}
+
+	if got := reader.closeCallCount(); got != 1 {
+		t.Fatalf("reader.Close() calls = %d, want 1", got)
+	}
+
+	stats := closeWithTimeoutStatsSnapshot()
+	if stats.Started != 1 {
+		t.Fatalf("stats.Started = %d, want 1", stats.Started)
+	}
+	if stats.Suppressed != 0 {
+		t.Fatalf("stats.Suppressed = %d, want 0", stats.Suppressed)
+	}
+	if stats.SuppressedDuplicate != 0 {
+		t.Fatalf("stats.SuppressedDuplicate = %d, want 0", stats.SuppressedDuplicate)
+	}
+
+	if logText := logs.String(); strings.Contains(logText, "shared session slate AV close error") {
+		t.Fatalf("logs = %q, want no slate AV close warning on normal canceled shutdown", logText)
+	}
+}
+
 func TestCloseSlateAVRecoveryReaderWithTimeoutNilReaderReturnsNil(t *testing.T) {
 	session := &sharedRuntimeSession{}
 	if err := session.closeSlateAVRecoveryReaderWithTimeout(nil, 25*time.Millisecond); err != nil {
@@ -6471,6 +8323,53 @@ func TestCloseSlateAVRecoveryReaderWithTimeoutCanceledFontConfigLogsDebug(t *tes
 	}
 }
 
+func TestCloseSlateAVRecoveryReaderWithTimeoutCanceledSignalKilledLogsDebug(t *testing.T) {
+	resetCloseWithTimeoutStatsForTest()
+	t.Cleanup(resetCloseWithTimeoutStatsForTest)
+
+	logs := newTestLogBuffer()
+	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	session := &sharedRuntimeSession{
+		manager: &SessionManager{
+			cfg: sessionManagerConfig{
+				logger: logger,
+			},
+			logger: logger,
+		},
+		channel: channels.Channel{
+			ChannelID:   47,
+			GuideNumber: "147",
+		},
+	}
+
+	closeErr := errors.New("signal: killed: ffmpeg terminated during shutdown")
+	lifecycleCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := session.closeSlateAVRecoveryReaderWithTimeoutWithLifecycleContext(
+		lifecycleCtx,
+		&testRecoveryFillerCloseErrorReader{closeErr: closeErr},
+		250*time.Millisecond,
+	)
+	if !errors.Is(err, closeErr) {
+		t.Fatalf("closeSlateAVRecoveryReaderWithTimeoutWithLifecycleContext() error = %v, want %v", err, closeErr)
+	}
+
+	logText := logs.String()
+	if strings.Contains(logText, "level=WARN msg=\"shared session slate AV close error\"") {
+		t.Fatalf("logs = %q, want no WARN for benign canceled process exit", logText)
+	}
+	if !strings.Contains(logText, "level=DEBUG msg=\"shared session slate AV close error\"") {
+		t.Fatalf("logs = %q, want DEBUG close-log entry", logText)
+	}
+	if !strings.Contains(logText, "close_error_type=non_timeout_benign_canceled_exit") {
+		t.Fatalf("logs = %q, want benign canceled-exit close marker", logText)
+	}
+	if !strings.Contains(logText, "close_lifecycle_error=\"context canceled\"") {
+		t.Fatalf("logs = %q, want lifecycle cancel context marker", logText)
+	}
+}
+
 func TestCloseSlateAVRecoveryReaderWithTimeoutCanceledNonFontStillWarns(t *testing.T) {
 	resetCloseWithTimeoutStatsForTest()
 	t.Cleanup(resetCloseWithTimeoutStatsForTest)
@@ -6512,6 +8411,135 @@ func TestCloseSlateAVRecoveryReaderWithTimeoutCanceledNonFontStillWarns(t *testi
 	}
 	if strings.Contains(logText, "non_timeout_benign_fontconfig_canceled") {
 		t.Fatalf("logs = %q, did not expect benign FontConfig downgrade marker", logText)
+	}
+}
+
+func TestLogSourceStartupFailureIncludesNormalizedFieldSet(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name                string
+		err                 error
+		idleStartupCanceled bool
+		recoveryCycle       int64
+		recoveryReason      string
+		recoveryAttempt     int
+		recoveryMaxAttempts int
+		wantFields          []string
+	}{
+		{
+			name:                "initial startup failure still includes recovery fields",
+			err:                 errors.New("source closed before startup bytes were received"),
+			idleStartupCanceled: false,
+			recoveryCycle:       0,
+			recoveryReason:      "",
+			recoveryAttempt:     0,
+			recoveryMaxAttempts: 0,
+			wantFields: []string{
+				"msg=\"shared session source startup failed\"",
+				"channel_id=91",
+				"guide_number=191",
+				"source_id=19",
+				"source_item_key=src:test:startup",
+				"reason=\"source closed before startup bytes were received\"",
+				"idle_startup_canceled=false",
+				"recovery_cycle=0",
+				"recovery_reason=\"\"",
+				"recovery_attempt=0",
+				"recovery_max_attempts=0",
+				"source_startup_probe_raw_bytes=4096",
+				"source_startup_probe_trimmed_bytes=3072",
+				"source_startup_random_access_ready=true",
+				"source_startup_component_state=video_audio",
+				"source_startup_retry_reason=retry_probe",
+			},
+		},
+		{
+			name:                "recovery retry failure reuses same schema",
+			err:                 errors.New("server returned 404"),
+			idleStartupCanceled: true,
+			recoveryCycle:       3,
+			recoveryReason:      "stall",
+			recoveryAttempt:     2,
+			recoveryMaxAttempts: 5,
+			wantFields: []string{
+				"msg=\"shared session source startup failed\"",
+				"channel_id=91",
+				"guide_number=191",
+				"source_id=19",
+				"source_item_key=src:test:startup",
+				"reason=\"upstream returned status 404\"",
+				"idle_startup_canceled=true",
+				"recovery_cycle=3",
+				"recovery_reason=stall",
+				"recovery_attempt=2",
+				"recovery_max_attempts=5",
+				"source_startup_probe_raw_bytes=4096",
+				"source_startup_probe_trimmed_bytes=3072",
+				"source_startup_random_access_ready=true",
+				"source_startup_component_state=video_audio",
+				"source_startup_retry_reason=retry_probe",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			logs := newTestLogBuffer()
+			logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			session := &sharedRuntimeSession{
+				manager: &SessionManager{
+					cfg: sessionManagerConfig{
+						logger: logger,
+					},
+					logger: logger,
+				},
+				channel: channels.Channel{
+					ChannelID:   91,
+					GuideNumber: "191",
+				},
+			}
+
+			session.logSourceStartupFailure(
+				channels.Source{
+					SourceID: 19,
+					ItemKey:  "src:test:startup",
+				},
+				tc.err,
+				tc.idleStartupCanceled,
+				tc.recoveryCycle,
+				tc.recoveryReason,
+				tc.recoveryAttempt,
+				tc.recoveryMaxAttempts,
+				startupProbeTelemetry{
+					rawBytes:      4096,
+					trimmedBytes:  3072,
+					cutoverOffset: 1024,
+					droppedBytes:  256,
+				},
+				true,
+				"h264",
+				startupStreamInventory{
+					detectionMethod:  "probe",
+					videoStreamCount: 1,
+					audioStreamCount: 1,
+					videoCodecs:      []string{"h264"},
+					audioCodecs:      []string{"aac"},
+				},
+				true,
+				"retry_probe",
+			)
+
+			logText := logs.String()
+			for _, want := range tc.wantFields {
+				if !strings.Contains(logText, want) {
+					t.Fatalf("logs = %q, want field %q", logText, want)
+				}
+			}
+		})
 	}
 }
 
@@ -7271,8 +9299,8 @@ func TestSharedSessionRecoveryHeartbeatSlateAVPassesPTSOffsetFromBoundaryPCR(t *
 		t.Fatalf("recoveryBoundaryPCRBase = %d, want %d", got, want)
 	}
 
-	if got, want := cfg.PTSOffset, pcrBaseToDuration(boundaryBase); got != want {
-		t.Fatalf("factory PTS offset = %s, want %s", got, want)
+	if got, minimum := cfg.PTSOffset, pcrBaseToDuration(boundaryBase); got < minimum || got > minimum+10*time.Millisecond {
+		t.Fatalf("factory PTS offset = %s, want within [%s, %s]", got, minimum, minimum+10*time.Millisecond)
 	}
 }
 
@@ -13995,9 +16023,12 @@ func TestSharedSessionShouldTrackCycleFailureByHealthyWindow(t *testing.T) {
 
 	session.lastSourceSelectedAt = now.Add(-600 * time.Millisecond)
 	session.lastSourceSelectReason = "recovery_cycle_3:source_eof"
+	session.sourceSelectionGeneration = 1
+	session.sourceProbationGeneration = 1
+	session.sourceProbationOutcome = "probationary"
 	track, healthyFor, selectReason := session.shouldTrackCycleFailure(now)
-	if track {
-		t.Fatal("track = true, want false for short-lived recovery-selected source")
+	if !track {
+		t.Fatal("track = false, want true for a probationary recovery-selected source")
 	}
 	if healthyFor < 500*time.Millisecond || healthyFor > 700*time.Millisecond {
 		t.Fatalf("healthyFor = %s, want ~600ms", healthyFor)
@@ -14026,7 +16057,73 @@ func TestSharedSessionShouldTrackCycleFailureByHealthyWindow(t *testing.T) {
 	}
 }
 
-func TestSessionManagerSkipsShortLivedRecoveryCycleFailurePersistence(t *testing.T) {
+func TestProbationFailureOutcomeTreatsManualRecoveryAsCancellation(t *testing.T) {
+	got := probationFailureOutcome(&manualRecoveryError{reason: "ui_manual_trigger"}, true)
+	if got != "canceled" {
+		t.Fatalf("probationFailureOutcome(manual recovery) = %q, want canceled", got)
+	}
+}
+
+func TestHardRecoveryPhaseMatchesFirstRecoveryDefinition(t *testing.T) {
+	now := time.Unix(1_784_000_000, 0).UTC()
+	tests := []struct {
+		name             string
+		recoveryCycle    int64
+		selectedAt       time.Time
+		sessionStartedAt time.Time
+		want             string
+	}{
+		{
+			name:             "first recovery at fifty nine seconds is early",
+			selectedAt:       now.Add(-59 * time.Second),
+			sessionStartedAt: now.Add(-70 * time.Second),
+			want:             "early",
+		},
+		{
+			name:             "selection time not session startup controls boundary",
+			selectedAt:       now.Add(-59 * time.Second),
+			sessionStartedAt: now.Add(-2 * time.Minute),
+			want:             "early",
+		},
+		{
+			name:             "first recovery at sixty seconds is steady",
+			selectedAt:       now.Add(-time.Minute),
+			sessionStartedAt: now.Add(-61 * time.Second),
+			want:             "steady",
+		},
+		{
+			name:             "later recovery inside first minute is steady",
+			recoveryCycle:    1,
+			selectedAt:       now.Add(-10 * time.Second),
+			sessionStartedAt: now.Add(-20 * time.Second),
+			want:             "steady",
+		},
+		{
+			name:             "session time is legacy fallback",
+			sessionStartedAt: now.Add(-10 * time.Second),
+			want:             "early",
+		},
+		{
+			name:       "missing baseline is steady",
+			selectedAt: time.Time{},
+			want:       "steady",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hardRecoveryPhase(
+				tc.recoveryCycle,
+				tc.selectedAt,
+				tc.sessionStartedAt,
+				now,
+			); got != tc.want {
+				t.Fatalf("hardRecoveryPhase() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSessionManagerPersistsShortLivedRecoveryProbationFailure(t *testing.T) {
 	stalling := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
@@ -14157,11 +16254,11 @@ func TestSessionManagerSkipsShortLivedRecoveryCycleFailurePersistence(t *testing
 	if !hasFailureReason(failures, 10, "stall") {
 		t.Fatalf("failures = %#v, want stall failure persisted for source 10", failures)
 	}
-	if hasFailureReason(failures, 11, "source stream ended") {
-		t.Fatalf("failures = %#v, did not expect short-lived recovery source EOF to be persisted for source 11", failures)
+	if !hasFailureReason(failures, 11, "startup_passed_unstable_eof") {
+		t.Fatalf("failures = %#v, want short-lived recovery source EOF persisted for source 11", failures)
 	}
-	if !containsInt64(successes, 11) {
-		t.Fatalf("successes = %#v, want short-lived recovery source 11 to start successfully", successes)
+	if containsInt64(successes, 11) {
+		t.Fatalf("successes = %#v, short-lived recovery source 11 must not receive a success reset", successes)
 	}
 }
 
@@ -15385,8 +17482,29 @@ JSON
 	if got := len(manager.Snapshot()); got != 0 {
 		t.Fatalf("len(snapshot) = %d, want 0 sessions after startup failure", got)
 	}
-	if strings.Contains(logs.String(), "source_startup_retry_reason=") {
-		t.Fatalf("logs unexpectedly include selected-source startup retry reason after startup failure: %s", logs.String())
+	logText := logs.String()
+	if strings.Contains(logText, "msg=\"shared session selected source\"") {
+		t.Fatalf("logs unexpectedly include selected-source success log after startup failure: %s", logText)
+	}
+	for _, needle := range []string{
+		"msg=\"shared session source startup failed\"",
+		"recovery_cycle=0",
+		"recovery_reason=\"\"",
+		"recovery_attempt=1",
+		"recovery_max_attempts=1",
+		"source_startup_probe_raw_bytes=",
+		"source_startup_probe_trimmed_bytes=",
+		"source_startup_probe_cutover_offset=0",
+		"source_startup_probe_dropped_bytes=0",
+		"source_startup_random_access_ready=",
+		"source_startup_inventory_method=",
+		"source_startup_component_state=",
+		"source_startup_retry_relaxed_probe=",
+		"source_startup_retry_reason=",
+	} {
+		if !strings.Contains(logText, needle) {
+			t.Fatalf("logs = %q, want %q", logText, needle)
+		}
 	}
 }
 
@@ -15632,12 +17750,22 @@ func TestSetSourceStateWithStartupProbeDefersRecoveryProbeUntilStable(t *testing
 		t.Fatalf("probe calls while recovery reselections are unstable = %d, want 0", got)
 	}
 
+	if got := atomic.LoadInt64(&probeCalls); got != 0 {
+		t.Fatalf("probe calls before source graduation = %d, want 0", got)
+	}
+	graduatedAt := time.Now().UTC().Add(200 * time.Millisecond)
+	if !session.maybeGraduateSourceHealth(graduatedAt, PumpStats{
+		BytesPublished:  1,
+		ChunksPublished: 1,
+		LastPublishAt:   graduatedAt,
+	}) {
+		t.Fatal("maybeGraduateSourceHealth() = false, want true")
+	}
 	waitFor(t, time.Second, func() bool {
 		return atomic.LoadInt64(&probeCalls) == 1
 	})
-	time.Sleep(40 * time.Millisecond)
 	if got := atomic.LoadInt64(&probeCalls); got != 1 {
-		t.Fatalf("probe calls after stable window = %d, want 1", got)
+		t.Fatalf("probe calls after probation graduation = %d, want 1", got)
 	}
 
 	session.mu.Lock()
@@ -15655,7 +17783,7 @@ func TestSetSourceStateWithStartupProbeDefersRecoveryProbeUntilStable(t *testing
 	}
 }
 
-func TestSetSourceStateWithStartupProbeAppliesRapidReselectCooldown(t *testing.T) {
+func TestSetSourceStateWithStartupProbeSkipsUngradedRapidReselections(t *testing.T) {
 	previousProbeRunner := streamProfileProbeRunner
 	t.Cleanup(func() {
 		streamProfileProbeRunner = previousProbeRunner
@@ -15676,7 +17804,7 @@ func TestSetSourceStateWithStartupProbeAppliesRapidReselectCooldown(t *testing.T
 		cfg: sessionManagerConfig{
 			mode:                  "ffmpeg-copy",
 			stallDetect:           220 * time.Millisecond,
-			cycleFailureMinHealth: 0,
+			cycleFailureMinHealth: 200 * time.Millisecond,
 		},
 	}
 	session := &sharedRuntimeSession{
@@ -15704,19 +17832,384 @@ func TestSetSourceStateWithStartupProbeAppliesRapidReselectCooldown(t *testing.T
 	}
 
 	session.setSourceState(sourceA, "ffmpeg-copy", "initial_startup")
-	waitFor(t, time.Second, func() bool {
-		return atomic.LoadInt64(&probeCalls) == 1
-	})
+	time.Sleep(30 * time.Millisecond)
+	if got := atomic.LoadInt64(&probeCalls); got != 0 {
+		t.Fatalf("probe calls for ungraduated source A = %d, want 0", got)
+	}
 
 	session.setSourceState(sourceB, "ffmpeg-copy", "manual_reselect")
 	time.Sleep(60 * time.Millisecond)
-	if got := atomic.LoadInt64(&probeCalls); got != 1 {
-		t.Fatalf("probe calls before cooldown elapsed = %d, want 1", got)
+	if got := atomic.LoadInt64(&probeCalls); got != 0 {
+		t.Fatalf("probe calls before source B graduation = %d, want 0", got)
 	}
 
+	graduatedAt := time.Now().UTC().Add(250 * time.Millisecond)
+	if !session.maybeGraduateSourceHealth(graduatedAt, PumpStats{
+		BytesPublished:  1,
+		ChunksPublished: 1,
+		LastPublishAt:   graduatedAt,
+	}) {
+		t.Fatal("maybeGraduateSourceHealth() = false, want true for source B")
+	}
 	waitFor(t, time.Second, func() bool {
-		return atomic.LoadInt64(&probeCalls) == 2
+		return atomic.LoadInt64(&probeCalls) == 1
 	})
+}
+
+func TestSetSourceStateSkipsProfileProbeForFreshPersistedProfile(t *testing.T) {
+	previousProbeRunner := streamProfileProbeRunner
+	t.Cleanup(func() { streamProfileProbeRunner = previousProbeRunner })
+	var probeCalls atomic.Int64
+	streamProfileProbeRunner = func(context.Context, string, string, time.Duration) (streamProfile, error) {
+		probeCalls.Add(1)
+		return streamProfile{}, nil
+	}
+
+	manager := &SessionManager{cfg: sessionManagerConfig{mode: "ffmpeg-copy", cycleFailureMinHealth: 0}}
+	session := &sharedRuntimeSession{
+		manager:     manager,
+		channel:     channels.Channel{ChannelID: 42, GuideNumber: "142"},
+		ctx:         context.Background(),
+		cancel:      func() {},
+		subscribers: map[uint64]SubscriberStats{},
+		startedAt:   time.Now().UTC(),
+	}
+	session.setSourceState(channels.Source{
+		SourceID:          10,
+		StreamURL:         "http://example.test/fresh.m3u8",
+		LastProbeAt:       time.Now().UTC().Unix(),
+		ProfileWidth:      1920,
+		ProfileHeight:     1080,
+		ProfileVideoCodec: "h264",
+		ProfileAudioCodec: "aac",
+		ProfileBitrateBPS: 4_000_000,
+	}, "ffmpeg-copy", "initial_startup")
+	time.Sleep(80 * time.Millisecond)
+	if got := probeCalls.Load(); got != 0 {
+		t.Fatalf("profile probe calls = %d, want 0 for a fresh persisted profile", got)
+	}
+	session.mu.Lock()
+	profile := session.sourceProfile
+	session.mu.Unlock()
+	if profile.Width != 1920 || profile.VideoCodec != "h264" {
+		t.Fatalf("persisted runtime profile = %#v, want 1920-wide h264", profile)
+	}
+}
+
+func TestProfileProbeScopeStateMapIsBoundedAndPrunesIdleScopes(t *testing.T) {
+	manager := &SessionManager{
+		profileProbeScopeSem: make(map[string]*streamProfileProbeScopeState),
+	}
+	base := time.Now().UTC()
+
+	manager.profileProbeMu.Lock()
+	for i := 0; i < profileProbeScopeStateLimit; i++ {
+		scope := fmt.Sprintf("provider-%03d.example", i)
+		state := manager.profileProbeScopeStateLocked(scope, base.Add(time.Duration(i)*time.Millisecond))
+		manager.releaseProfileProbeScopeStateLocked(state, base.Add(time.Duration(i)*time.Millisecond))
+	}
+	newState := manager.profileProbeScopeStateLocked("provider-new.example", base.Add(time.Hour))
+	manager.releaseProfileProbeScopeStateLocked(newState, base.Add(time.Hour))
+	gotSize := len(manager.profileProbeScopeSem)
+	idleSize := manager.profileProbeIdleScopes.Len()
+	_, oldestRetained := manager.profileProbeScopeSem["provider-000.example"]
+	_, newestRetained := manager.profileProbeScopeSem["provider-new.example"]
+	manager.profileProbeMu.Unlock()
+
+	if gotSize != profileProbeScopeStateLimit {
+		t.Fatalf("profileProbeScopeSem size = %d, want %d", gotSize, profileProbeScopeStateLimit)
+	}
+	if oldestRetained {
+		t.Fatal("oldest idle profile-probe scope was not pruned")
+	}
+	if !newestRetained {
+		t.Fatal("new profile-probe scope was not retained after pruning")
+	}
+	if idleSize != profileProbeScopeStateLimit {
+		t.Fatalf("profile-probe idle LRU size = %d, want %d", idleSize, profileProbeScopeStateLimit)
+	}
+}
+
+func TestProfileProbeScopeStateMapUsesObservableShardedOverflowWhenAllScopesActive(t *testing.T) {
+	manager := &SessionManager{
+		profileProbeScopeSem: make(map[string]*streamProfileProbeScopeState),
+	}
+	base := time.Now().UTC()
+	overflowBefore := testutil.ToFloat64(streamProfileProbeScopeOverflowMetric)
+
+	manager.profileProbeMu.Lock()
+	for i := 0; i < profileProbeScopeStateLimit; i++ {
+		manager.profileProbeScopeStateLocked(
+			fmt.Sprintf("active-%03d.example", i),
+			base.Add(time.Duration(i)*time.Millisecond),
+		)
+	}
+	firstScope := "overflow-a.example"
+	secondScope := "overflow-b.example"
+	for profileProbeOverflowShardIndex(secondScope) == profileProbeOverflowShardIndex(firstScope) {
+		secondScope = "x" + secondScope
+	}
+	firstOverflow := manager.profileProbeScopeStateLocked(firstScope, base.Add(time.Hour))
+	secondOverflow := manager.profileProbeScopeStateLocked(secondScope, base.Add(time.Hour))
+	gotSize := len(manager.profileProbeScopeSem)
+	shardCount := len(manager.profileProbeOverflowShards)
+	manager.profileProbeMu.Unlock()
+
+	if gotSize != profileProbeScopeStateLimit {
+		t.Fatalf("profileProbeScopeSem size = %d, want %d", gotSize, profileProbeScopeStateLimit)
+	}
+	if shardCount != profileProbeOverflowShardCount {
+		t.Fatalf("profile-probe overflow shard count = %d, want %d", shardCount, profileProbeOverflowShardCount)
+	}
+	if !firstOverflow.overflow || !secondOverflow.overflow {
+		t.Fatal("new scopes did not use bounded overflow shards")
+	}
+	if firstOverflow == secondOverflow {
+		t.Fatal("distinct overflow shard hashes unexpectedly serialized on one state")
+	}
+	select {
+	case firstOverflow.sem <- struct{}{}:
+	default:
+		t.Fatal("first overflow shard could not acquire independently")
+	}
+	defer func() { <-firstOverflow.sem }()
+	select {
+	case secondOverflow.sem <- struct{}{}:
+	default:
+		t.Fatal("second overflow shard serialized behind unrelated provider scope")
+	}
+	defer func() { <-secondOverflow.sem }()
+	if delta := testutil.ToFloat64(streamProfileProbeScopeOverflowMetric) - overflowBefore; delta < 2 {
+		t.Fatalf("profile-probe overflow metric delta = %v, want at least 2", delta)
+	}
+}
+
+func TestNormalizeSessionManagerConfigUsesConfiguredSourceProfileFreshness(t *testing.T) {
+	configured := normalizeSessionManagerConfig(SessionManagerConfig{SourceProfileFreshness: 6 * time.Hour})
+	if configured.sourceProfileFreshness != 6*time.Hour {
+		t.Fatalf("sourceProfileFreshness = %s, want 6h", configured.sourceProfileFreshness)
+	}
+	defaults := normalizeSessionManagerConfig(SessionManagerConfig{})
+	if defaults.sourceProfileFreshness != defaultSharedSourceProfileFreshness {
+		t.Fatalf("default sourceProfileFreshness = %s, want %s", defaults.sourceProfileFreshness, defaultSharedSourceProfileFreshness)
+	}
+}
+
+func TestProfileProbeErrorLoggingDoesNotExposeCredentialURL(t *testing.T) {
+	previousProbeRunner := streamProfileProbeRunner
+	t.Cleanup(func() { streamProfileProbeRunner = previousProbeRunner })
+	streamProfileProbeRunner = func(context.Context, string, string, time.Duration) (streamProfile, error) {
+		return streamProfile{}, errors.New("server returned 401 for http://alice:secret@example.test/live.ts?token=top-secret")
+	}
+
+	logs := newTestLogBuffer()
+	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	manager := &SessionManager{
+		cfg:    sessionManagerConfig{mode: "ffmpeg-copy", cycleFailureMinHealth: 0, ffprobePath: "ffprobe"},
+		logger: logger,
+	}
+	session := &sharedRuntimeSession{
+		manager:     manager,
+		channel:     channels.Channel{ChannelID: 42, GuideNumber: "142"},
+		ctx:         context.Background(),
+		cancel:      func() {},
+		subscribers: map[uint64]SubscriberStats{},
+		startedAt:   time.Now().UTC(),
+	}
+	session.setSourceState(channels.Source{
+		SourceID:  10,
+		StreamURL: "http://alice:secret@example.test/live.ts?token=top-secret",
+	}, "ffmpeg-copy", "initial_startup")
+	waitFor(t, time.Second, func() bool {
+		return strings.Contains(logs.String(), "shared session profile probe finished")
+	})
+	logText := logs.String()
+	for _, secret := range []string{"alice", "secret", "top-secret", "token="} {
+		if strings.Contains(logText, secret) {
+			t.Fatalf("profile probe logs exposed %q: %s", secret, logText)
+		}
+	}
+	if !strings.Contains(logText, "result_class=upstream") {
+		t.Fatalf("profile probe logs missing bounded upstream result class: %s", logText)
+	}
+}
+
+func TestProfileProbeResultClassIsBounded(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "success", want: "success"},
+		{name: "canceled", err: context.Canceled, want: "canceled"},
+		{name: "deadline", err: context.DeadlineExceeded, want: "timeout"},
+		{name: "timeout text", err: errors.New("ffprobe timed out"), want: "timeout"},
+		{name: "provider status", err: errors.New("server returned status 503"), want: "upstream"},
+		{name: "malformed media", err: errors.New("invalid data found while processing input"), want: "decode"},
+		{name: "other", err: errors.New("probe process unavailable"), want: "error"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := profileProbeResultClass(tc.err); got != tc.want {
+				t.Fatalf("profileProbeResultClass(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProfileProbeReselectionCannotPersistStaleGeneration(t *testing.T) {
+	previousProbeRunner := streamProfileProbeRunner
+	t.Cleanup(func() { streamProfileProbeRunner = previousProbeRunner })
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstStartedOnce sync.Once
+	streamProfileProbeRunner = func(_ context.Context, _ string, streamURL string, _ time.Duration) (streamProfile, error) {
+		if strings.Contains(streamURL, "first.m3u8") {
+			firstStartedOnce.Do(func() { close(firstStarted) })
+			<-releaseFirst
+			return streamProfile{Width: 1111, VideoCodec: "h264"}, nil
+		}
+		return streamProfile{Width: 2222, VideoCodec: "h264"}, nil
+	}
+
+	provider := &fakeChannelsProvider{}
+	manager := &SessionManager{
+		cfg: sessionManagerConfig{
+			mode:                     "ffmpeg-copy",
+			cycleFailureMinHealth:    0,
+			ffprobePath:              "ffprobe",
+			sourceHealthDrainTimeout: time.Second,
+		},
+		channels: provider,
+		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	session := &sharedRuntimeSession{
+		manager:     manager,
+		channel:     channels.Channel{ChannelID: 42, GuideNumber: "142"},
+		ctx:         context.Background(),
+		cancel:      func() {},
+		subscribers: map[uint64]SubscriberStats{},
+		startedAt:   time.Now().UTC(),
+	}
+	session.setSourceState(channels.Source{
+		SourceID:  10,
+		StreamURL: "http://example.test/first.m3u8",
+	}, "ffmpeg-copy:source=10", "initial_startup")
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first-generation profile probe did not start")
+	}
+
+	session.setSourceState(channels.Source{
+		SourceID:  11,
+		StreamURL: "http://example.test/second.m3u8",
+	}, "ffmpeg-copy:source=11", "recovery_cycle_1:source_eof")
+	close(releaseFirst)
+	waitFor(t, 2*time.Second, func() bool {
+		provider.mu.Lock()
+		defer provider.mu.Unlock()
+		return len(provider.profileUpdates) == 1
+	})
+
+	provider.mu.Lock()
+	updates := append([]sourceProfileUpdateCall(nil), provider.profileUpdates...)
+	provider.mu.Unlock()
+	if len(updates) != 1 || updates[0].sourceID != 11 || updates[0].profile.Width != 2222 {
+		t.Fatalf("profile updates = %#v, want only current generation source 11", updates)
+	}
+	session.mu.Lock()
+	profile := session.sourceProfile
+	generation := session.sourceSelectionGeneration
+	session.mu.Unlock()
+	if generation != 2 || profile.Width != 2222 {
+		t.Fatalf("runtime profile generation=%d profile=%#v, want generation 2 width 2222", generation, profile)
+	}
+}
+
+func TestProfileProbeSingleflightAndProviderScopeSerialization(t *testing.T) {
+	previousProbeRunner := streamProfileProbeRunner
+	t.Cleanup(func() { streamProfileProbeRunner = previousProbeRunner })
+
+	manager := &SessionManager{}
+	var calls atomic.Int64
+	release := make(chan struct{})
+	streamProfileProbeRunner = func(context.Context, string, string, time.Duration) (streamProfile, error) {
+		calls.Add(1)
+		<-release
+		return streamProfile{Width: 1280}, nil
+	}
+	results := make(chan streamProfile, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			profile, _ := manager.runStreamProfileProbeSingleflight(
+				context.Background(),
+				"ffprobe",
+				"http://example.test/shared.m3u8",
+				10,
+			)
+			results <- profile
+		}()
+	}
+	waitFor(t, time.Second, func() bool { return calls.Load() == 1 })
+	close(release)
+	for i := 0; i < 2; i++ {
+		select {
+		case profile := <-results:
+			if profile.Width != 1280 {
+				t.Fatalf("coalesced profile width = %d, want 1280", profile.Width)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for coalesced profile result")
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("same-URL probe calls = %d, want 1", got)
+	}
+
+	var active atomic.Int64
+	var maxActive atomic.Int64
+	calls.Store(0)
+	streamProfileProbeRunner = func(context.Context, string, string, time.Duration) (streamProfile, error) {
+		calls.Add(1)
+		current := active.Add(1)
+		for {
+			previous := maxActive.Load()
+			if current <= previous || maxActive.CompareAndSwap(previous, current) {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+		active.Add(-1)
+		return streamProfile{}, nil
+	}
+	done := make(chan struct{}, 2)
+	for _, path := range []string{"one.m3u8", "two.m3u8"} {
+		path := path
+		go func() {
+			_, _ = manager.runStreamProfileProbeSingleflight(
+				context.Background(),
+				"ffprobe",
+				"http://example.test/"+path,
+				10,
+			)
+			done <- struct{}{}
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for provider-scoped probes")
+		}
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("distinct-URL probe calls = %d, want 2", got)
+	}
+	if got := maxActive.Load(); got != 1 {
+		t.Fatalf("maximum concurrent probes for one provider = %d, want 1", got)
+	}
 }
 
 func TestSetSourceStatePersistsStreamProfileToStore(t *testing.T) {
@@ -16744,6 +19237,128 @@ func TestShouldRequireStartupRandomAccess(t *testing.T) {
 	var nilSession *sharedRuntimeSession
 	if got := nilSession.shouldRequireStartupRandomAccess(0); got {
 		t.Fatalf("nil session shouldRequireStartupRandomAccess() = %t, want false", got)
+	}
+}
+
+func TestSessionManagerDefaultInitialRandomAccessGateFailsOverSparseKeyframeSource(t *testing.T) {
+	tmp := t.TempDir()
+	noRandomAccessPath := filepath.Join(tmp, "no-random-access.ts")
+	randomAccessPath := filepath.Join(tmp, "random-access.ts")
+
+	nonIDR := startupTestPESPackets(
+		0x0101,
+		0x00,
+		0xE0,
+		[]byte{0x00, 0x00, 0x01, 0x41, 0x9a, 0x01},
+	)
+	randomAccess := startupTestPESPackets(
+		0x0101,
+		0x01,
+		0xE0,
+		[]byte{
+			0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f,
+			0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x06, 0xe2,
+			0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21,
+		},
+	)
+	base := startupTestProbeWithPMTStreams(0x1B, 0x0F)
+	noRandomAccess := append(append([]byte{}, base...), nonIDR...)
+	withRandomAccess := append(append(append([]byte{}, base...), nonIDR...), randomAccess...)
+	for len(noRandomAccess) < 8*mpegTSPacketSize {
+		noRandomAccess = append(noRandomAccess, mpegTSNullPacketChunk(1)...)
+	}
+	for len(withRandomAccess) < 8*mpegTSPacketSize {
+		withRandomAccess = append(withRandomAccess, mpegTSNullPacketChunk(1)...)
+	}
+	if err := os.WriteFile(noRandomAccessPath, noRandomAccess, 0o644); err != nil {
+		t.Fatalf("WriteFile(no random access) error = %v", err)
+	}
+	if err := os.WriteFile(randomAccessPath, withRandomAccess, 0o644); err != nil {
+		t.Fatalf("WriteFile(random access) error = %v", err)
+	}
+
+	ffmpegPath := writeExecutable(t, tmp, "ffmpeg-random-access-parity.sh", fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+input=""
+prev=""
+for arg in "$@"; do
+  if [[ "$prev" == "-i" ]]; then
+    input="$arg"
+    break
+  fi
+  prev="$arg"
+done
+case "$input" in
+  *sparse)
+    cat %q
+    sleep 2
+    ;;
+  *ready)
+    cat %q
+    while true; do
+      cat %q
+      sleep 0.01
+    done
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`, noRandomAccessPath, randomAccessPath, randomAccessPath))
+
+	provider := &fakeChannelsProvider{
+		channelsByGuide: map[string]channels.Channel{
+			"101": {ChannelID: 1, GuideNumber: "101", GuideName: "Random Access", Enabled: true},
+		},
+		sourcesByID: map[int64][]channels.Source{
+			1: {
+				{SourceID: 10, ChannelID: 1, ItemKey: "src:sparse", StreamURL: "http://example.test/sparse", PriorityIndex: 0, Enabled: true},
+				{SourceID: 11, ChannelID: 1, ItemKey: "src:ready", StreamURL: "http://example.test/ready", PriorityIndex: 1, Enabled: true},
+			},
+		},
+	}
+	manager := NewSessionManager(SessionManagerConfig{
+		Mode:                            "ffmpeg-copy",
+		FFmpegPath:                      ffmpegPath,
+		StartupTimeout:                  250 * time.Millisecond,
+		StartupRandomAccessRecoveryOnly: false,
+		MinProbeBytes:                   5 * mpegTSPacketSize,
+		MaxFailovers:                    1,
+		FailoverTotalTimeout:            2 * time.Second,
+		BufferChunkBytes:                mpegTSPacketSize,
+		BufferPublishFlushInterval:      10 * time.Millisecond,
+		StallDetect:                     time.Second,
+		StallFailoverGrace:              time.Second,
+		StallHardDeadline:               2 * time.Second,
+		CycleFailureMinHealth:           5 * time.Second,
+		RecoveryFillerEnabled:           true,
+		RecoveryFillerMode:              recoveryFillerModeSlateAV,
+		RecoveryFillerInterval:          50 * time.Millisecond,
+		SessionIdleTimeout:              50 * time.Millisecond,
+	}, NewPool(1), provider)
+
+	sub, err := manager.Subscribe(context.Background(), provider.channelsByGuide["101"])
+	if err != nil {
+		t.Fatalf("Subscribe() error = %v", err)
+	}
+	defer sub.Close()
+	stats := sub.Stats()
+	if stats.SourceID != 11 {
+		t.Fatalf("SourceID = %d, want random-access-ready fallback 11", stats.SourceID)
+	}
+	if !stats.SourceStartupRandomAccessReady || stats.SourceStartupRandomAccessCodec != "h264" {
+		t.Fatalf(
+			"startup random access = ready:%t codec:%q, want true/h264",
+			stats.SourceStartupRandomAccessReady,
+			stats.SourceStartupRandomAccessCodec,
+		)
+	}
+	waitFor(t, time.Second, func() bool {
+		return hasFailureReason(provider.sourceFailures(), 10, "random-access") ||
+			hasFailureReason(provider.sourceFailures(), 10, "random access")
+	})
+	if containsInt64(provider.sourceSuccesses(), 10) {
+		t.Fatalf("successes = %#v, sparse-keyframe source must not be admitted", provider.sourceSuccesses())
 	}
 }
 

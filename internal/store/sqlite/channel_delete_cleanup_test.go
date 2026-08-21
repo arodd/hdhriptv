@@ -259,6 +259,187 @@ func TestDeleteDynamicChannelQueryRemovesChildRowsAndPrunesOrphans(t *testing.T)
 	}
 }
 
+func TestSyncDynamicChannelBlocksRemovesChildRowsForStaleGeneratedChannels(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+		{
+			ItemKey:    "src:dynamic-sync-cleanup:one",
+			ChannelKey: "name:dynamic-sync-cleanup-one",
+			Name:       "Dynamic Sync Cleanup One",
+			Group:      "News",
+			StreamURL:  "http://example.com/dynamic-sync-cleanup-one.ts",
+		},
+		{
+			ItemKey:    "src:dynamic-sync-cleanup:two",
+			ChannelKey: "name:dynamic-sync-cleanup-two",
+			Name:       "Dynamic Sync Cleanup Two",
+			Group:      "News",
+			StreamURL:  "http://example.com/dynamic-sync-cleanup-two.ts",
+		},
+	}); err != nil {
+		t.Fatalf("UpsertPlaylistItems(initial) error = %v", err)
+	}
+
+	created, err := store.CreateDynamicChannelQuery(ctx, channels.DynamicChannelQueryCreate{
+		Name:        "Dynamic Sync Cleanup Query",
+		GroupName:   "News",
+		SearchQuery: "dynamic sync cleanup",
+	})
+	if err != nil {
+		t.Fatalf("CreateDynamicChannelQuery() error = %v", err)
+	}
+	if _, err := store.SyncDynamicChannelBlocks(ctx); err != nil {
+		t.Fatalf("SyncDynamicChannelBlocks(initial) error = %v", err)
+	}
+
+	generatedRows, err := loadGeneratedChannelsForTest(ctx, store, created.QueryID)
+	if err != nil {
+		t.Fatalf("loadGeneratedChannelsForTest(initial) error = %v", err)
+	}
+	if len(generatedRows) != 2 {
+		t.Fatalf("len(generatedRows initial) = %d, want 2", len(generatedRows))
+	}
+
+	removedChannelID := int64(0)
+	for _, row := range generatedRows {
+		if row.ItemKey == "src:dynamic-sync-cleanup:one" {
+			removedChannelID = row.ChannelID
+			break
+		}
+	}
+	if removedChannelID <= 0 {
+		t.Fatal("missing generated channel for src:dynamic-sync-cleanup:one")
+	}
+
+	dvrInstanceID := insertDeleteCleanupDVRInstanceForTest(t, ctx, store)
+	if _, err := store.db.ExecContext(
+		ctx,
+		`INSERT INTO published_channel_dvr_map (
+			channel_id,
+			dvr_instance_id,
+			dvr_lineup_id,
+			dvr_lineup_channel
+		)
+		VALUES (?, ?, ?, ?)`,
+		removedChannelID,
+		dvrInstanceID,
+		"USA-TEST",
+		"10000",
+	); err != nil {
+		t.Fatalf("insert published_channel_dvr_map for stale generated channel error = %v", err)
+	}
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+		{
+			ItemKey:    "src:dynamic-sync-cleanup:two",
+			ChannelKey: "name:dynamic-sync-cleanup-two",
+			Name:       "Dynamic Sync Cleanup Two",
+			Group:      "News",
+			StreamURL:  "http://example.com/dynamic-sync-cleanup-two.ts",
+		},
+	}); err != nil {
+		t.Fatalf("UpsertPlaylistItems(pruned) error = %v", err)
+	}
+	if _, err := store.SyncDynamicChannelBlocks(ctx); err != nil {
+		t.Fatalf("SyncDynamicChannelBlocks(stale cleanup) error = %v", err)
+	}
+
+	if got := countDeleteCleanupRowsForTest(t, ctx, store, `SELECT COUNT(*) FROM published_channels WHERE channel_id = ?`, removedChannelID); got != 0 {
+		t.Fatalf("published_channels rows for stale generated channel = %d, want 0", got)
+	}
+	if got := countDeleteCleanupRowsForTest(t, ctx, store, `SELECT COUNT(*) FROM channel_sources WHERE channel_id = ?`, removedChannelID); got != 0 {
+		t.Fatalf("channel_sources rows for stale generated channel = %d, want 0", got)
+	}
+	if got := countDeleteCleanupRowsForTest(t, ctx, store, `SELECT COUNT(*) FROM published_channel_dvr_map WHERE channel_id = ?`, removedChannelID); got != 0 {
+		t.Fatalf("published_channel_dvr_map rows for stale generated channel = %d, want 0", got)
+	}
+}
+
+func TestSyncDynamicChannelBlocksRemovesChildRowsForOrphanGeneratedChannels(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+		{
+			ItemKey:    "src:dynamic-orphan-cleanup:one",
+			ChannelKey: "name:dynamic-orphan-cleanup-one",
+			Name:       "Dynamic Orphan Cleanup One",
+			Group:      "News",
+			StreamURL:  "http://example.com/dynamic-orphan-cleanup-one.ts",
+		},
+	}); err != nil {
+		t.Fatalf("UpsertPlaylistItems(initial) error = %v", err)
+	}
+
+	created, err := store.CreateDynamicChannelQuery(ctx, channels.DynamicChannelQueryCreate{
+		Name:        "Dynamic Orphan Cleanup Query",
+		GroupName:   "News",
+		SearchQuery: "dynamic orphan cleanup",
+	})
+	if err != nil {
+		t.Fatalf("CreateDynamicChannelQuery() error = %v", err)
+	}
+	if _, err := store.SyncDynamicChannelBlocks(ctx); err != nil {
+		t.Fatalf("SyncDynamicChannelBlocks(initial) error = %v", err)
+	}
+
+	generatedRows, err := loadGeneratedChannelsForTest(ctx, store, created.QueryID)
+	if err != nil {
+		t.Fatalf("loadGeneratedChannelsForTest(initial) error = %v", err)
+	}
+	if len(generatedRows) != 1 {
+		t.Fatalf("len(generatedRows initial) = %d, want 1", len(generatedRows))
+	}
+	channelID := generatedRows[0].ChannelID
+
+	dvrInstanceID := insertDeleteCleanupDVRInstanceForTest(t, ctx, store)
+	if _, err := store.db.ExecContext(
+		ctx,
+		`INSERT INTO published_channel_dvr_map (
+			channel_id,
+			dvr_instance_id,
+			dvr_lineup_id,
+			dvr_lineup_channel
+		)
+		VALUES (?, ?, ?, ?)`,
+		channelID,
+		dvrInstanceID,
+		"USA-TEST",
+		"10000",
+	); err != nil {
+		t.Fatalf("insert published_channel_dvr_map for orphan generated channel error = %v", err)
+	}
+
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM dynamic_channel_queries WHERE query_id = ?`, created.QueryID); err != nil {
+		t.Fatalf("delete dynamic_channel_queries row directly error = %v", err)
+	}
+	if _, err := store.SyncDynamicChannelBlocks(ctx); err != nil {
+		t.Fatalf("SyncDynamicChannelBlocks(orphan cleanup) error = %v", err)
+	}
+
+	if got := countDeleteCleanupRowsForTest(t, ctx, store, `SELECT COUNT(*) FROM published_channels WHERE channel_id = ?`, channelID); got != 0 {
+		t.Fatalf("published_channels rows for orphan generated channel = %d, want 0", got)
+	}
+	if got := countDeleteCleanupRowsForTest(t, ctx, store, `SELECT COUNT(*) FROM channel_sources WHERE channel_id = ?`, channelID); got != 0 {
+		t.Fatalf("channel_sources rows for orphan generated channel = %d, want 0", got)
+	}
+	if got := countDeleteCleanupRowsForTest(t, ctx, store, `SELECT COUNT(*) FROM published_channel_dvr_map WHERE channel_id = ?`, channelID); got != 0 {
+		t.Fatalf("published_channel_dvr_map rows for orphan generated channel = %d, want 0", got)
+	}
+}
+
 func insertDeleteCleanupDVRInstanceForTest(t testing.TB, ctx context.Context, store *Store) int64 {
 	t.Helper()
 

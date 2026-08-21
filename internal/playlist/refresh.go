@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -20,11 +19,6 @@ type Fetcher interface {
 	FetchAndParse(ctx context.Context, playlistURL string) ([]Item, error)
 }
 
-// StreamingFetcher fetches and parses playlists incrementally.
-type StreamingFetcher interface {
-	FetchAndParseEach(ctx context.Context, playlistURL string, onItem func(Item) error) (int, error)
-}
-
 // CatalogStore persists playlist catalog items.
 type CatalogStore interface {
 	UpsertPlaylistItems(ctx context.Context, items []Item) error
@@ -35,23 +29,11 @@ type SourceCatalogStore interface {
 	UpsertPlaylistItemsForSource(ctx context.Context, sourceID int64, items []Item) error
 }
 
-// StreamingCatalogStore persists playlist items from a streaming source.
-type StreamingCatalogStore interface {
-	UpsertPlaylistItemsStream(ctx context.Context, stream ItemStream) (int, error)
-}
-
-// StreamingSourceCatalogStore persists playlist items incrementally for one playlist source.
-type StreamingSourceCatalogStore interface {
-	UpsertPlaylistItemsStreamForSource(ctx context.Context, sourceID int64, stream ItemStream) (int, error)
-}
-
 // Refresher coordinates fetch + persist operations.
 type Refresher struct {
 	fetcher Fetcher
 	store   CatalogStore
 	logger  *slog.Logger
-
-	mu sync.Mutex
 }
 
 func NewRefresher(fetcher Fetcher, store CatalogStore, logger ...*slog.Logger) *Refresher {
@@ -63,51 +45,6 @@ func NewRefresher(fetcher Fetcher, store CatalogStore, logger ...*slog.Logger) *
 		}
 	}
 	return &Refresher{fetcher: fetcher, store: store, logger: activeLogger}
-}
-
-func (r *Refresher) Refresh(ctx context.Context, playlistURL string) (int, error) {
-	if r.fetcher == nil || r.store == nil {
-		return 0, fmt.Errorf("refresher is not fully configured")
-	}
-
-	startedAt := time.Now().UTC()
-	if r.logger != nil {
-		r.logger.Info(
-			"playlist refresh started",
-			"playlist_url_configured", strings.TrimSpace(playlistURL) != "",
-			"started_at", startedAt,
-		)
-	}
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if streamingFetcher, ok := r.fetcher.(StreamingFetcher); ok {
-		if streamingStore, ok := r.store.(StreamingCatalogStore); ok {
-			itemCount, err := streamingStore.UpsertPlaylistItemsStream(ctx, func(yield func(Item) error) error {
-				_, streamErr := streamingFetcher.FetchAndParseEach(ctx, playlistURL, yield)
-				return streamErr
-			})
-			if err != nil {
-				r.logRefreshFinished(startedAt, itemCount, err)
-				return 0, err
-			}
-			r.logRefreshFinished(startedAt, itemCount, nil)
-			return itemCount, nil
-		}
-	}
-
-	items, err := r.fetcher.FetchAndParse(ctx, playlistURL)
-	if err != nil {
-		r.logRefreshFinished(startedAt, 0, err)
-		return 0, err
-	}
-	if err := r.store.UpsertPlaylistItems(ctx, items); err != nil {
-		r.logRefreshFinished(startedAt, len(items), err)
-		return 0, err
-	}
-	r.logRefreshFinished(startedAt, len(items), nil)
-	return len(items), nil
 }
 
 // RefreshForSource refreshes one playlist source into source-scoped catalog storage.
@@ -134,29 +71,6 @@ func (r *Refresher) RefreshForSource(ctx context.Context, source PlaylistSource)
 			"playlist_url_configured", playlistURL != "",
 			"started_at", startedAt,
 		)
-	}
-
-	if streamingFetcher, ok := r.fetcher.(StreamingFetcher); ok {
-		if streamingStore, ok := r.store.(StreamingSourceCatalogStore); ok {
-			itemCount, err := streamingStore.UpsertPlaylistItemsStreamForSource(ctx, source.SourceID, func(yield func(Item) error) error {
-				_, streamErr := streamingFetcher.FetchAndParseEach(ctx, playlistURL, func(item Item) error {
-					namespaced, namespaceErr := namespacePlaylistItemForSource(item, source)
-					if namespaceErr != nil {
-						return namespaceErr
-					}
-					return yield(namespaced)
-				})
-				return streamErr
-			})
-			r.logSourceRefreshFinished(startedAt, source, itemCount, err)
-			if err != nil {
-				return 0, err
-			}
-			return itemCount, nil
-		}
-		if source.SourceID != primaryPlaylistSourceIDForRefresh {
-			return 0, fmt.Errorf("source-scoped streaming catalog store is not configured")
-		}
 	}
 
 	items, err := r.fetcher.FetchAndParse(ctx, playlistURL)
@@ -226,33 +140,6 @@ func namespacePlaylistItemKeyForSource(itemKey string, source PlaylistSource) (s
 		return itemKey, nil
 	}
 	return prefix + itemKey, nil
-}
-
-func (r *Refresher) logRefreshFinished(startedAt time.Time, itemCount int, err error) {
-	if r == nil || r.logger == nil {
-		return
-	}
-
-	duration := time.Since(startedAt)
-	if duration < 0 {
-		duration = 0
-	}
-	if err != nil {
-		r.logger.Warn(
-			"playlist refresh finished",
-			"result", "error",
-			"item_count", itemCount,
-			"duration", duration.String(),
-			"error", err,
-		)
-		return
-	}
-	r.logger.Info(
-		"playlist refresh finished",
-		"result", "success",
-		"item_count", itemCount,
-		"duration", duration.String(),
-	)
 }
 
 func (r *Refresher) logSourceRefreshFinished(startedAt time.Time, source PlaylistSource, itemCount int, err error) {

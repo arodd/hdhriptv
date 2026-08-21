@@ -1,3 +1,43 @@
+- 2026-08-21 [bug] Fixed dynamic block quality floor being dropped by the service-layer input normalizer on create/update.
+- 2026-08-21 [feature] Added quality-floor editors to the channel and dynamic-block detail pages (inherit/override/disable per level, propagated to generated channels on sync).
+- 2026-08-21 [feature] Added quality floor auto-recovery: global QUALITY_FLOOR_MIN_* settings with channel/dynamic-block quality_floor overrides that trigger recovery and demote sources measuring below minimum bitrate, resolution, or frame rate.
+- 2026-08-21 [feature] Added two-tier recovery filler: decoder-neutral null/PSI keepalive during the stall-failover grace window (RECOVERY_FILLER_GRACE_MODE, default null) with promotion to the full filler and transition boundary only on escalation, so self-healing gaps no longer flash slate.
+- 2026-07-14 [bug] Hardened soft-gap resume completion and clean-idle health so teardown cannot strand waiters or let very short sessions clear early-failure history.
+- 2026-07-14 [bug] Sharded and instrumented profile-probe overflow, made playlist/startup-sync limits explicit, and removed floating private-registry release defaults.
+- 2026-07-14 [docs] Clarified probation floors, watchdog timing, profile-probe overflow telemetry, FFmpeg attempt correlation, and private release configuration.
+- 2026-07-11 [bug] Bounded playlist response memory, kept database writes outside HTTP body reads, batched refresh seen keys, and made startup sync timeouts configurable.
+- 2026-07-11 [bug] Kept soft-gap status responsive during filler cutover, completed short-session source health on clean idle, and bounded/configured profile-probe state.
+- 2026-07-11 [docs] Corrected the production playlist batch-memory model and documented clean-idle health, soft-gap outcomes, and new ingest/profile controls.
+- 2026-07-10 [feature] Added an overrideable `release-local-internal` shortcut for publishing multi-architecture images to the internal registry.
+- 2026-07-10 [bug] Reduced production playlist-sync write amplification by preserving unchanged catalog rows, using transaction-local refresh seen sets, and extending the initial startup-sync budget.
+- 2026-07-10 [docs] Documented seen-set refresh semantics and the changed lifecycle timestamp behavior for stable playlist items.
+- 2026-07-10 [bug] Split recoverable stream gaps from hard source failover, allowing FFmpeg reconnects to resume behind serialized filler without unnecessary source churn.
+- 2026-07-10 [bug] Added strict initial random-access admission, generation-safe source-health probation, delayed provider-scoped profile probes, and credential-safe FFmpeg diagnostics.
+- 2026-07-10 [docs] Documented recovery timing and rollback controls and expanded the release-health dashboard with soft-gap, probation, admission, probe, and disconnect telemetry.
+- 2026-06-29 [bug] Fixed source-scoped playlist sync timeouts by decoupling remote playlist reads from SQLite catalog writes.
+- 2026-03-06 [docs] Clarified volatile-query canonicalization behavior and guide-range overlap wording in the public catalog, data-model, README, and configuration docs.
+- 2026-03-06 [bug] Rejected favorites adds that would overlap reserved dynamic guide numbers and treated `hmssign` as a volatile signing query key during URL canonicalization.
+- 2026-03-06 [docs] Clarified traditional guide-range startup limits and URL canonicalization query-key rules in the public configuration, operations, and catalog/data-model docs.
+- 2026-03-06 [bug] Narrowed canonical URL volatile-query filtering so stable keys such as `author`, `authority`, and `authorization_type` continue to participate in playlist and source identity.
+- 2026-03-06 [bug] Rejected overlapping traditional guide ranges during startup migration and traditional channel create/reorder flows before they can collide with reserved dynamic guides.
+- 2026-03-06 [docs] Documented the multi-provider DVR connection-test contract, transactional reverse-sync behavior, and pinned local release helper-image requirements.
+- 2026-03-06 [bug] Aligned `release-local` and `release-github-sync-tag` on shared pinned `BINFMT_IMAGE` validation, added hermetic release-path regression coverage, and made docs path checks portable to Alpine/BusyBox environments.
+- 2026-03-06 [bug] Hardened DVR config and reverse-sync flows by clearing stale lineup caches on config writes, committing bulk reverse-sync imports transactionally, waiting for detached DVR work during shutdown, and adding Jellyfin preflight connection testing.
+- 2026-03-05 [docs] Documented playlist-sync JSON run summaries, durable scheduler freshness tracking, and automatic analyzer-cache invalidation semantics.
+- 2026-03-05 [bug] Hardened automation jobs by persisting terminal progress counters, durably recording scheduled last-success state, invalidating auto-prioritize cache on analyzer probe-setting changes, and counting empty stream URLs as real analysis failures.
+- 2026-03-05 [docs] Updated automation/operations freshness guidance and the release-health Grafana panel to derive scheduler freshness from last-success timestamps.
+- 2026-03-05 [bug] Live-reloaded auto-prioritize analyzer probe settings, updated schedule last-success metrics immediately on successful runs, and redacted persisted analyzer error snippets.
+- 2026-03-05 [bug] Hardened streaming recovery by giving the pump sole slate-AV close ownership, downgrading benign canceled ffmpeg shutdown noise, lowering duplicate-only close suppression severity, and standardizing startup-failure warning fields.
+- 2026-03-05 [bug] Hardened catalog persistence by cleaning generated-channel child rows during sync/query deletion, unifying URL identity canonicalization, and moving dynamic-block/catalog-filter scans onto source-aware keyset plans.
+- 2026-03-05 [bug] Exposed operator-visible async dynamic-sync and DVR lineup-reload status in admin APIs/UI, with focused HTTP lifecycle regression coverage.
+- 2026-03-05 [docs] Documented the separate DVR reverse-sync state surface and strict boolean validation for DVR lineup and mapping queries.
+- 2026-03-05 [bug] Fixed dynamic generated-channel reorder refresh to reload canonical rows immediately, exposed last reverse-sync results in the DVR state/UI, and reject malformed DVR boolean query parameters.
+- 2026-03-05 [docs] Clarified that UPnP browse support is read-only, omits event subscriptions, and advertises empty search/sort capabilities.
+- 2026-03-05 [bug] Stopped advertising unsupported UPnP eventing and search/sort capabilities so device XML, SCPD metadata, and SOAP responses match the implemented control surface.
+- 2026-03-05 [docs] Documented trusted-proxy public URL handling and the new non-loopback admin-auth requirement with the temporary `ALLOW_OPEN_ADMIN` compatibility escape hatch.
+- 2026-03-05 [bug] Hardened discovery/public protocol behavior by preserving explicit advertised HTTP bind hosts, trusting forwarded public URL headers only from configured proxies, and requiring admin auth by default on non-loopback listeners.
+- 2026-03-05 [bug] Updated Catalog dynamic channel creation to include explicit playlist `source_ids` from the source filter when selected.
+- 2026-03-05 [bug] Fixed playlist source filter dropdown toggling in UI templates, renamed source-reset actions from "All Sources" to "Clear", and moved the catalog source filter panel above the group list for visibility.
 - 2026-03-04 [docs] Added a ready-to-import Grafana release-health dashboard bundle (`deploy/grafana/hdhriptv-release-health-dashboard.json`) with Prometheus/Loki signals and import instructions.
 - 2026-03-04 [feature] Delivered multi-source playlist support across backend and UI: source CRUD/config parsing, source-scoped sync/reconcile/filtering APIs, per-source virtual tuner pools with live reconfiguration, source-aware auto-prioritize/scheduler behavior, and playlist-source metadata/badges across automation, catalog, channels, and tuners surfaces.
 - 2026-03-04 [bug] Hardened multi-source runtime contracts and scale behavior by enforcing strict source uniqueness/validation, startup reconcile + initial-sync gating rules, deterministic source deletion + dependent cleanup, explicit unsupported source-scoped operation errors, resilient virtual-tuner lease transitions, source-key entropy/index/query-plan improvements, and live discovery tuner-count consistency after runtime reload.

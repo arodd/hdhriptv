@@ -342,6 +342,78 @@ func TestServiceReloadLineupForPlaylistSyncOutcomeSkipsIncompleteJellyfinConfig(
 	}
 }
 
+func TestServiceTestConnectionIncludesActiveProviderResults(t *testing.T) {
+	t.Parallel()
+
+	store := &fakeStore{
+		instance: InstanceConfig{
+			ID:               1,
+			Provider:         ProviderChannels,
+			ActiveProviders:  []ProviderType{ProviderChannels, ProviderJellyfin},
+			ChannelsBaseURL:  "http://channels.example.invalid:8089",
+			JellyfinBaseURL:  "http://jellyfin.example.invalid:8096",
+			JellyfinAPIToken: "token-abc",
+		},
+	}
+	channelsProvider := &fakeProvider{
+		providerType: ProviderChannels,
+		deviceChannels: map[string]DVRDeviceChannel{
+			"A100": {Key: "A100", DeviceID: "8F07FDC6", Number: "100"},
+			"A101": {Key: "A101", DeviceID: "8F07FDC6", Number: "101"},
+		},
+	}
+	jellyfinProvider := &fakeProvider{
+		providerType: ProviderJellyfin,
+		preflightResult: JellyfinPreflightResult{
+			SelectedTunerHostID: "host-jellyfin",
+			TunerHostCount:      2,
+		},
+	}
+
+	svc, err := NewService(store, "8F07FDC6", nil)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+	svc.lineupProviderBuild = func(instance InstanceConfig, _ *http.Client) (LineupReloadProvider, error) {
+		switch instance.Provider {
+		case ProviderChannels:
+			return channelsProvider, nil
+		case ProviderJellyfin:
+			return jellyfinProvider, nil
+		default:
+			return nil, fmt.Errorf("unexpected provider %q", instance.Provider)
+		}
+	}
+	svc.mappingProviderBuild = func(instance InstanceConfig, _ *http.Client) (MappingProvider, error) {
+		switch instance.Provider {
+		case ProviderChannels:
+			return channelsProvider, nil
+		default:
+			return nil, fmt.Errorf("unexpected mapping provider %q", instance.Provider)
+		}
+	}
+
+	result, err := svc.TestConnection(context.Background(), TestRequest{AllProviders: true})
+	if err != nil {
+		t.Fatalf("TestConnection() error = %v", err)
+	}
+	if got, want := result.Provider, string(ProviderChannels); got != want {
+		t.Fatalf("result.Provider = %q, want %q", got, want)
+	}
+	if got := len(result.Providers); got != 2 {
+		t.Fatalf("len(result.Providers) = %d, want 2", got)
+	}
+	if got, want := result.Providers[1].Provider, string(ProviderJellyfin); got != want {
+		t.Fatalf("result.Providers[1].Provider = %q, want %q", got, want)
+	}
+	if got, want := result.Providers[1].SelectedTunerHostID, "host-jellyfin"; got != want {
+		t.Fatalf("result.Providers[1].SelectedTunerHostID = %q, want %q", got, want)
+	}
+	if got := len(jellyfinProvider.preflightCalls); got != 1 {
+		t.Fatalf("len(jellyfinProvider.preflightCalls) = %d, want 1", got)
+	}
+}
+
 func TestServiceReloadLineupForPlaylistSyncOutcomeSkipsWhenConfiguredJellyfinProviderIsNotActive(t *testing.T) {
 	t.Parallel()
 
@@ -970,6 +1042,55 @@ func TestServiceUpdateConfigStopsOnMappingProviderBuildError(t *testing.T) {
 	}
 }
 
+func TestServiceUpdateConfigClearsCachedLineups(t *testing.T) {
+	t.Parallel()
+
+	store := &recordingFakeStore{
+		fakeStore: fakeStore{
+			instance: InstanceConfig{
+				ID:       1,
+				Provider: ProviderChannels,
+				BaseURL:  "http://channels.lan:8089",
+			},
+		},
+	}
+
+	svc, err := NewService(store, "8F07FDC6", nil)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+	setServiceProvider(svc, &fakeProvider{providerType: ProviderChannels})
+
+	svc.cachedLineups = []DVRLineup{{ID: "USA-STALE", Name: "Stale"}}
+	svc.cachedLineupsAt = 1234
+
+	state, err := svc.UpdateConfig(context.Background(), InstanceConfig{
+		ID:       1,
+		Provider: ProviderChannels,
+		BaseURL:  "http://channels.next.invalid:8089",
+	})
+	if err != nil {
+		t.Fatalf("UpdateConfig() error = %v", err)
+	}
+	if got := len(state.CachedLineups); got != 0 {
+		t.Fatalf("len(state.CachedLineups) = %d, want 0 after config change", got)
+	}
+	if got := state.CachedLineupsAt; got != 0 {
+		t.Fatalf("state.CachedLineupsAt = %d, want 0 after config change", got)
+	}
+
+	reloaded, err := svc.GetState(context.Background())
+	if err != nil {
+		t.Fatalf("GetState() error = %v", err)
+	}
+	if got := len(reloaded.CachedLineups); got != 0 {
+		t.Fatalf("len(reloaded.CachedLineups) = %d, want 0 after config change", got)
+	}
+	if got := reloaded.CachedLineupsAt; got != 0 {
+		t.Fatalf("reloaded.CachedLineupsAt = %d, want 0 after config change", got)
+	}
+}
+
 func TestServiceSyncMirrorDeviceClearsUnconfigured(t *testing.T) {
 	t.Parallel()
 
@@ -1420,6 +1541,9 @@ func TestServiceReverseSyncImportsMappings(t *testing.T) {
 	if len(store.upsertCalls) != 2 {
 		t.Fatalf("len(store.upsertCalls) = %d, want 2", len(store.upsertCalls))
 	}
+	if got := len(store.applyCalls); got != 1 {
+		t.Fatalf("len(store.applyCalls) = %d, want 1 bulk apply", got)
+	}
 
 	byChannelID := map[int64]ChannelMapping{}
 	for _, mapping := range store.upsertCalls {
@@ -1436,6 +1560,60 @@ func TestServiceReverseSyncImportsMappings(t *testing.T) {
 	}
 	if got := byChannelID[11].DVRStationRef; got != "24504" {
 		t.Fatalf("channel 11 DVRStationRef = %q, want 24504", got)
+	}
+}
+
+func TestServiceReverseSyncApplyFailureReturnsWithoutPartialPersistence(t *testing.T) {
+	t.Parallel()
+
+	store := &fakeStore{
+		instance: InstanceConfig{
+			ID:              1,
+			Provider:        ProviderChannels,
+			BaseURL:         "http://channels.lan:8089",
+			DefaultLineupID: "USA-TEST",
+		},
+		channels: []ChannelMapping{
+			{ChannelID: 10, GuideNumber: "100", GuideName: "CBS", Enabled: true},
+			{ChannelID: 11, GuideNumber: "101", GuideName: "FOX", Enabled: true},
+		},
+		applyErr: fmt.Errorf("transaction aborted"),
+	}
+
+	provider := &fakeProvider{
+		deviceChannels: map[string]DVRDeviceChannel{
+			"A100": {Key: "A100", DeviceID: "8F07FDC6", Number: "100"},
+			"A101": {Key: "A101", DeviceID: "8F07FDC6", Number: "101"},
+		},
+		stationsByLineup: map[string][]DVRStation{
+			"USA-TEST": {
+				{StationRef: "21234", LineupChannel: "2", CallSign: "WCCO"},
+				{StationRef: "24504", LineupChannel: "3", CallSign: "KMSP"},
+			},
+		},
+		customByLineup: map[string]map[string]string{
+			"USA-TEST": {
+				"A100": "21234",
+				"A101": "24504",
+			},
+		},
+	}
+
+	svc, err := NewService(store, "8F07FDC6", nil)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+	setServiceProvider(svc, provider)
+
+	_, err = svc.ReverseSync(context.Background(), ReverseSyncRequest{})
+	if err == nil || !strings.Contains(err.Error(), "transaction aborted") {
+		t.Fatalf("ReverseSync() error = %v, want transaction-aborted context", err)
+	}
+	if got := len(store.applyCalls); got != 1 {
+		t.Fatalf("len(store.applyCalls) = %d, want 1 attempted bulk apply", got)
+	}
+	if got := len(store.upsertCalls); got != 0 {
+		t.Fatalf("len(store.upsertCalls) = %d, want 0 single-row writes after bulk failure", got)
 	}
 }
 
@@ -1895,6 +2073,102 @@ func TestServiceGetStateLastSyncReturnsDeepCopy(t *testing.T) {
 	}
 }
 
+func TestServiceSetLastReverseSyncStoresDeepCopy(t *testing.T) {
+	t.Parallel()
+
+	store := &fakeStore{
+		instance: InstanceConfig{
+			ID:       1,
+			Provider: ProviderChannels,
+			BaseURL:  "http://channels.lan:8089",
+		},
+	}
+
+	svc, err := NewService(store, "8F07FDC6", nil)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	result := ReverseSyncResult{
+		LineupID: "USA-TEST",
+		Warnings: []string{"initial reverse warning"},
+	}
+
+	svc.setLastReverseSync(result)
+
+	result.LineupID = "MUTATED"
+	result.Warnings[0] = "mutated reverse warning"
+	result.Warnings = append(result.Warnings, "another")
+
+	state, err := svc.GetState(context.Background())
+	if err != nil {
+		t.Fatalf("GetState() error = %v", err)
+	}
+	if state.LastReverseSync == nil {
+		t.Fatal("state.LastReverseSync = nil, want non-nil")
+	}
+	if got := state.LastReverseSync.LineupID; got != "USA-TEST" {
+		t.Fatalf("state.LastReverseSync.LineupID = %q, want USA-TEST", got)
+	}
+	if got := state.LastReverseSync.Warnings[0]; got != "initial reverse warning" {
+		t.Fatalf("state.LastReverseSync.Warnings[0] = %q, want initial reverse warning", got)
+	}
+	if got := len(state.LastReverseSync.Warnings); got != 1 {
+		t.Fatalf("len(state.LastReverseSync.Warnings) = %d, want 1", got)
+	}
+}
+
+func TestServiceGetStateLastReverseSyncReturnsDeepCopy(t *testing.T) {
+	t.Parallel()
+
+	store := &fakeStore{
+		instance: InstanceConfig{
+			ID:       1,
+			Provider: ProviderChannels,
+			BaseURL:  "http://channels.lan:8089",
+		},
+	}
+
+	svc, err := NewService(store, "8F07FDC6", nil)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	svc.setLastReverseSync(ReverseSyncResult{
+		LineupID: "USA-TEST",
+		Warnings: []string{"initial reverse warning"},
+	})
+
+	state, err := svc.GetState(context.Background())
+	if err != nil {
+		t.Fatalf("GetState() error = %v", err)
+	}
+	if state.LastReverseSync == nil {
+		t.Fatal("state.LastReverseSync = nil, want non-nil")
+	}
+
+	state.LastReverseSync.LineupID = "MUTATED"
+	state.LastReverseSync.Warnings[0] = "mutated reverse warning"
+	state.LastReverseSync.Warnings = append(state.LastReverseSync.Warnings, "another")
+
+	next, err := svc.GetState(context.Background())
+	if err != nil {
+		t.Fatalf("GetState() second call error = %v", err)
+	}
+	if next.LastReverseSync == nil {
+		t.Fatal("next.LastReverseSync = nil, want non-nil")
+	}
+	if got := next.LastReverseSync.LineupID; got != "USA-TEST" {
+		t.Fatalf("next.LastReverseSync.LineupID = %q, want USA-TEST", got)
+	}
+	if got := next.LastReverseSync.Warnings[0]; got != "initial reverse warning" {
+		t.Fatalf("next.LastReverseSync.Warnings[0] = %q, want initial reverse warning", got)
+	}
+	if got := len(next.LastReverseSync.Warnings); got != 1 {
+		t.Fatalf("len(next.LastReverseSync.Warnings) = %d, want 1", got)
+	}
+}
+
 func TestServiceBuildDeviceChannelIndex(t *testing.T) {
 	t.Parallel()
 
@@ -2109,6 +2383,8 @@ type fakeStore struct {
 	instance      InstanceConfig
 	channels      []ChannelMapping
 	upsertCalls   []ChannelMapping
+	applyCalls    [][]ChannelMapping
+	applyErr      error
 	mappingByChan map[int64]ChannelMapping
 }
 
@@ -2191,6 +2467,20 @@ func (s *fakeStore) UpsertChannelDVRMapping(_ context.Context, mapping ChannelMa
 	return mapping, nil
 }
 
+func (s *fakeStore) ApplyChannelDVRMappings(ctx context.Context, mappings []ChannelMapping) error {
+	copied := append([]ChannelMapping(nil), mappings...)
+	s.applyCalls = append(s.applyCalls, copied)
+	if s.applyErr != nil {
+		return s.applyErr
+	}
+	for _, mapping := range mappings {
+		if _, err := s.UpsertChannelDVRMapping(ctx, mapping); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *fakeStore) DeleteChannelDVRMapping(context.Context, int64, int64) error {
 	return fmt.Errorf("not implemented")
 }
@@ -2214,6 +2504,9 @@ type fakeProvider struct {
 	redownloadGuideLineupCalls []string
 	redownloadGuideLineupErr   error
 	providerType               ProviderType
+	preflightResult            JellyfinPreflightResult
+	preflightErr               error
+	preflightCalls             []string
 }
 
 func (p *fakeProvider) Type() ProviderType {
@@ -2245,6 +2538,14 @@ func (p *fakeProvider) RefreshGuideStations(context.Context) error {
 func (p *fakeProvider) RedownloadGuideLineup(_ context.Context, lineupID string) error {
 	p.redownloadGuideLineupCalls = append(p.redownloadGuideLineupCalls, strings.TrimSpace(lineupID))
 	return p.redownloadGuideLineupErr
+}
+
+func (p *fakeProvider) Preflight(_ context.Context, deviceID string) (JellyfinPreflightResult, error) {
+	p.preflightCalls = append(p.preflightCalls, strings.TrimSpace(deviceID))
+	if p.preflightErr != nil {
+		return JellyfinPreflightResult{}, p.preflightErr
+	}
+	return p.preflightResult, nil
 }
 
 func (p *fakeProvider) ListDeviceChannels(context.Context) (map[string]DVRDeviceChannel, error) {

@@ -31,33 +31,6 @@ require_cmd() {
   fi
 }
 
-ensure_pinned_image_reference() {
-  image_ref="$1"
-  if [ -z "$image_ref" ]; then
-    die "image reference is required"
-  fi
-
-  case "$image_ref" in
-    *@sha256:*)
-      return
-      ;;
-  esac
-
-  ref_without_digest="${image_ref%%@*}"
-  last_path_segment="${ref_without_digest##*/}"
-  case "$last_path_segment" in
-    *:latest)
-      die "image reference must not use floating :latest tag (${image_ref}); use a version tag or digest"
-      ;;
-    *:*)
-      return
-      ;;
-    *)
-      die "image reference must include an explicit version tag or digest (${image_ref})"
-      ;;
-  esac
-}
-
 ensure_remote_url() {
   remote_name="$1"
   remote_url="$2"
@@ -311,7 +284,7 @@ require_cmd docker
 require_cmd sha256sum
 require_cmd awk
 require_cmd sort
-ensure_pinned_image_reference "$BINFMT_IMAGE"
+./scripts/release/check-pinned-image-ref.sh "$BINFMT_IMAGE"
 
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   die "tracked changes detected; commit/stash tracked changes before running a release"

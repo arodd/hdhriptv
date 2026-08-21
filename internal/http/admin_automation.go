@@ -49,10 +49,11 @@ type AutomationRunner interface {
 
 // AutomationDeps contains services required by automation API/UI handlers.
 type AutomationDeps struct {
-	Settings  AutomationSettingsStore
-	Scheduler AutomationScheduler
-	Runner    AutomationRunner
-	JobFuncs  map[string]jobs.JobFunc
+	Settings       AutomationSettingsStore
+	Scheduler      AutomationScheduler
+	Runner         AutomationRunner
+	JobFuncs       map[string]jobs.JobFunc
+	ReloadAnalyzer func(context.Context) error
 }
 
 func (d AutomationDeps) validate() error {
@@ -332,7 +333,7 @@ func (h *AdminHandler) handlePutAutomation(w http.ResponseWriter, r *http.Reques
 		settingsUpdates[sqlite.SettingJobsAutoPrioritizeCron] = strings.TrimSpace(autoUpdate.cron)
 	}
 
-	schedulerSettingsUpdated := timezoneUpdated || playlistUpdate.apply || autoUpdate.apply
+	runtimePlan := automationRuntimeApplyPlanForSettings(settingsUpdates)
 	mutationCtx := r.Context()
 	if len(settingsUpdates) > 0 || playlistSourcesUpdated || playlistURLUpdated {
 		var cancelMutation context.CancelFunc
@@ -340,22 +341,44 @@ func (h *AdminHandler) handlePutAutomation(w http.ResponseWriter, r *http.Reques
 		defer cancelMutation()
 	}
 
+	autoPrioritizeCacheInvalidated := false
 	if len(settingsUpdates) > 0 {
 		var rollbackSettings map[string]string
-		if schedulerSettingsUpdated {
+		if runtimePlan.any() {
 			rollbackSettings, err = h.snapshotAutomationSettings(mutationCtx, settingsUpdates)
 			if err != nil {
 				http.Error(w, fmt.Sprintf("snapshot automation settings: %v", err), http.StatusInternalServerError)
 				return
 			}
 		}
+		invalidateAutoPrioritizeCache := analyzerProbeSettingsChanged(rollbackSettings, settingsUpdates)
+		autoPrioritizeCacheInvalidated = invalidateAutoPrioritizeCache
+		autoPrioritizeCacheDeleted := int64(0)
 
 		if err := h.automation.Settings.SetSettings(mutationCtx, settingsUpdates); err != nil {
 			http.Error(w, fmt.Sprintf("update automation settings: %v", err), http.StatusInternalServerError)
 			return
 		}
-		if schedulerSettingsUpdated {
-			if err := h.automation.Scheduler.LoadFromSettings(mutationCtx); err != nil {
+		if invalidateAutoPrioritizeCache {
+			autoPrioritizeCacheDeleted, err = h.automation.Settings.DeleteAllStreamMetrics(mutationCtx)
+			if err != nil {
+				if runtimePlan.any() {
+					restoreErr := h.restoreAutomationSettings(mutationCtx, rollbackSettings)
+					if restoreErr != nil {
+						http.Error(
+							w,
+							fmt.Sprintf("invalidate auto-prioritize cache: %v (rollback failed: %v)", err, restoreErr),
+							http.StatusInternalServerError,
+						)
+						return
+					}
+				}
+				http.Error(w, fmt.Sprintf("invalidate auto-prioritize cache: %v", err), http.StatusInternalServerError)
+				return
+			}
+		}
+		if runtimePlan.any() {
+			if err := h.applyAutomationRuntimeSettings(mutationCtx, runtimePlan); err != nil {
 				restoreErr := h.restoreAutomationSettings(mutationCtx, rollbackSettings)
 				if restoreErr != nil {
 					http.Error(
@@ -368,6 +391,14 @@ func (h *AdminHandler) handlePutAutomation(w http.ResponseWriter, r *http.Reques
 				http.Error(w, fmt.Sprintf("apply automation runtime settings: %v", err), http.StatusInternalServerError)
 				return
 			}
+		}
+		if invalidateAutoPrioritizeCache {
+			h.logAdminMutation(
+				r,
+				"admin auto-prioritize cache cleared",
+				"deleted", autoPrioritizeCacheDeleted,
+				"reason", "analyzer_probe_settings_changed",
+			)
 		}
 	}
 
@@ -439,12 +470,14 @@ func (h *AdminHandler) handlePutAutomation(w http.ResponseWriter, r *http.Reques
 
 	settingKeys := nonSchedulerAutomationSettingKeys(settingsUpdates)
 	if len(settingKeys) > 0 {
-		h.logAdminMutation(
-			r,
-			"admin automation settings updated",
+		logFields := []any{
 			"updated_keys", settingKeys,
 			"updated_count", len(settingKeys),
-		)
+		}
+		if autoPrioritizeCacheInvalidated {
+			logFields = append(logFields, "auto_prioritize_cache_invalidated", true)
+		}
+		h.logAdminMutation(r, "admin automation settings updated", logFields...)
 	}
 
 	payload, err := h.automationState(mutationCtx)
@@ -689,7 +722,7 @@ func (h *AdminHandler) normalizeAutomationPlaylistSourceUpserts(
 		if name == "" {
 			return nil, fmt.Errorf("playlist_sources[%d].name is required", i)
 		}
-		playlistURL := playlist.CanonicalPlaylistSourceURL(reqSource.PlaylistURL)
+		playlistURL := playlist.NormalizePlaylistSourceURL(reqSource.PlaylistURL)
 		if playlistURL == "" && sourceID != 1 {
 			return nil, fmt.Errorf("playlist_sources[%d].playlist_url is required", i)
 		}
@@ -1213,6 +1246,28 @@ func isCronError(err error) bool {
 	return strings.Contains(message, "cron")
 }
 
+type automationRuntimeApplyPlan struct {
+	reloadScheduler bool
+	reloadAnalyzer  bool
+}
+
+func (p automationRuntimeApplyPlan) any() bool {
+	return p.reloadScheduler || p.reloadAnalyzer
+}
+
+func automationRuntimeApplyPlanForSettings(values map[string]string) automationRuntimeApplyPlan {
+	plan := automationRuntimeApplyPlan{}
+	for key := range values {
+		if isSchedulerAutomationSettingKey(key) {
+			plan.reloadScheduler = true
+		}
+		if isAnalyzerRuntimeSettingKey(key) {
+			plan.reloadAnalyzer = true
+		}
+	}
+	return plan
+}
+
 func (h *AdminHandler) snapshotAutomationSettings(ctx context.Context, updates map[string]string) (map[string]string, error) {
 	snapshot := make(map[string]string, len(updates))
 	for key := range updates {
@@ -1236,8 +1291,25 @@ func (h *AdminHandler) restoreAutomationSettings(ctx context.Context, values map
 	if err := h.automation.Settings.SetSettings(ctx, values); err != nil {
 		return fmt.Errorf("restore settings: %w", err)
 	}
-	if err := h.automation.Scheduler.LoadFromSettings(ctx); err != nil {
-		return fmt.Errorf("reload scheduler after restore: %w", err)
+	if err := h.applyAutomationRuntimeSettings(ctx, automationRuntimeApplyPlanForSettings(values)); err != nil {
+		return fmt.Errorf("restore runtime settings: %w", err)
+	}
+	return nil
+}
+
+func (h *AdminHandler) applyAutomationRuntimeSettings(ctx context.Context, plan automationRuntimeApplyPlan) error {
+	if h == nil || h.automation == nil || !plan.any() {
+		return nil
+	}
+	if plan.reloadScheduler {
+		if err := h.automation.Scheduler.LoadFromSettings(ctx); err != nil {
+			return err
+		}
+	}
+	if plan.reloadAnalyzer && h.automation.ReloadAnalyzer != nil {
+		if err := h.automation.ReloadAnalyzer(ctx); err != nil {
+			return fmt.Errorf("reload analyzer: %w", err)
+		}
 	}
 	return nil
 }
@@ -1265,6 +1337,37 @@ func isSchedulerAutomationSettingKey(key string) bool {
 	default:
 		return false
 	}
+}
+
+func isAnalyzerRuntimeSettingKey(key string) bool {
+	switch key {
+	case sqlite.SettingAnalyzerProbeTimeoutMS,
+		sqlite.SettingAnalyzerAnalyzeDurationUS,
+		sqlite.SettingAnalyzerProbeSizeBytes,
+		sqlite.SettingAnalyzerBitrateMode,
+		sqlite.SettingAnalyzerSampleSeconds:
+		return true
+	default:
+		return false
+	}
+}
+
+func analyzerProbeSettingsChanged(previous, updates map[string]string) bool {
+	for key, nextValue := range updates {
+		if !isAnalyzerRuntimeSettingKey(key) {
+			continue
+		}
+		currentValue := automationDefaultSettingValue(key)
+		if previous != nil {
+			if snapshotValue, ok := previous[key]; ok {
+				currentValue = snapshotValue
+			}
+		}
+		if currentValue != nextValue {
+			return true
+		}
+	}
+	return false
 }
 
 func automationDefaultSettingValue(key string) string {

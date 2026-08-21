@@ -35,6 +35,26 @@ type InstanceConfig struct {
 	UpdatedAt                  int64          `json:"updated_at"`
 }
 
+// TestRequest controls DVR provider connectivity preflight behavior.
+type TestRequest struct {
+	Provider     ProviderType `json:"provider,omitempty"`
+	AllProviders bool         `json:"all_providers,omitempty"`
+}
+
+// ProviderTestResult captures connectivity/preflight status for one provider.
+type ProviderTestResult struct {
+	Reachable              bool                 `json:"reachable"`
+	Provider               string               `json:"provider"`
+	BaseURL                string               `json:"base_url"`
+	DeviceChannelCount     int                  `json:"device_channel_count"`
+	FilteredChannelCount   int                  `json:"filtered_channel_count"`
+	HDHRDeviceID           string               `json:"hdhr_device_id,omitempty"`
+	HDHRDeviceFilterActive bool                 `json:"hdhr_device_filter_active"`
+	SelectedTunerHostID    string               `json:"selected_tuner_host_id,omitempty"`
+	TunerHostCount         int                  `json:"tuner_host_count,omitempty"`
+	Providers              []ProviderTestResult `json:"providers,omitempty"`
+}
+
 // ChannelMapping stores per-channel DVR lineup association metadata.
 type ChannelMapping struct {
 	ChannelID        int64  `json:"channel_id"`

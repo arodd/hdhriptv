@@ -52,6 +52,14 @@ func TestStartupFailureReasonDetectsUpstreamStatus(t *testing.T) {
 			want: "upstream returned status 404: missing token",
 		},
 		{
+			name: "credential-bearing reason is sanitized",
+			err: &sourceStartupError{
+				reason: "upstream rejected https://alice:secret@example.test/live.ts?token=top-secret authorization: Bearer opaque-secret",
+				err:    io.EOF,
+			},
+			want: "upstream rejected https://example.test/live.ts authorization: Bearer <redacted>",
+		},
+		{
 			name: "nil error",
 			err:  nil,
 			want: "startup failed",
@@ -1470,6 +1478,20 @@ func TestSanitizeFFmpegStderrLineForLog(t *testing.T) {
 	}
 }
 
+func TestSanitizeFFmpegStderrForErrorSanitizesEveryLine(t *testing.T) {
+	raw := "first https://alice:secret@example.test/live.m3u8?token=signed\nsecond authorization: Bearer x.y.z api_key=opaque"
+	sanitized := sanitizeFFmpegStderrForError(raw)
+	for _, secret := range []string{"alice", "secret", "signed", "x.y.z", "opaque"} {
+		if strings.Contains(sanitized, secret) {
+			t.Fatalf("sanitizeFFmpegStderrForError leaked %q: %q", secret, sanitized)
+		}
+	}
+	if !strings.Contains(sanitized, "https://example.test/live.m3u8") ||
+		!strings.Contains(sanitized, "api_key=<redacted>") {
+		t.Fatalf("sanitizeFFmpegStderrForError() = %q, want sanitized URL/token markers", sanitized)
+	}
+}
+
 func TestFFmpegStderrLineLoggerSanitizesAndEmitsContext(t *testing.T) {
 	logs := newTestLogBuffer()
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -1481,11 +1503,12 @@ func TestFFmpegStderrLineLoggerSanitizesAndEmitsContext(t *testing.T) {
 			logLevel:     slog.LevelInfo,
 			maxLineBytes: 512,
 			context: ffmpegSourceStderrLogContext{
-				channelID:   91,
-				guideNumber: "191",
-				sourceID:    8,
-				sourceURL:   "https://alice:secret@example.test/live.m3u8?token=signed",
-				tunerID:     2,
+				channelID:        91,
+				guideNumber:      "191",
+				sourceID:         8,
+				sourceURL:        "https://alice:secret@example.test/live.m3u8?token=signed",
+				tunerID:          2,
+				startupAttemptID: 7,
 			},
 		},
 	)
@@ -1507,6 +1530,9 @@ func TestFFmpegStderrLineLoggerSanitizesAndEmitsContext(t *testing.T) {
 	}
 	if !strings.Contains(text, "channel_id=91") || !strings.Contains(text, "guide_number=191") || !strings.Contains(text, "source_id=8") || !strings.Contains(text, "tuner_id=2") {
 		t.Fatalf("stderr pass-through context fields missing from logs: %q", text)
+	}
+	if !strings.Contains(text, "source_startup_attempt_id=7") || strings.Contains(text, "source_selection_generation=") {
+		t.Fatalf("stderr pass-through startup-attempt correlation fields are ambiguous: %q", text)
 	}
 	if !strings.Contains(text, "source_url=https://example.test/live.m3u8") {
 		t.Fatalf("source_url not sanitized in context fields: %q", text)
@@ -3809,6 +3835,69 @@ func TestCloseWithTimeoutSuppressionLogsBudgetPressure(t *testing.T) {
 	}
 	if stats.Queued != 1 {
 		t.Fatalf("stats.Queued = %d, want 1", stats.Queued)
+	}
+}
+
+func TestCloseWithTimeoutSuppressionLogsDuplicateAtInfoLevel(t *testing.T) {
+	// Do not run t.Parallel(): mutates global slog default.
+	resetCloseWithTimeoutStatsForTest()
+	t.Cleanup(resetCloseWithTimeoutStatsForTest)
+
+	logs := newTestLogBuffer()
+	oldDefault := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() {
+		slog.SetDefault(oldDefault)
+	})
+
+	body := newStartupAbortBlockingBody()
+	defer body.release()
+
+	firstDone := make(chan struct{})
+	go func() {
+		closeWithTimeout(body, 750*time.Millisecond)
+		close(firstDone)
+	}()
+
+	select {
+	case <-body.closeStartedCh:
+	case <-time.After(time.Second):
+		t.Fatal("closeWithTimeout did not start a close call within 1s")
+	}
+
+	closeWithTimeout(body, 750*time.Millisecond)
+
+	waitFor(t, time.Second, func() bool {
+		text := logs.String()
+		return strings.Contains(text, "closeWithTimeout suppression observed") &&
+			strings.Contains(text, "reason=duplicate")
+	})
+
+	body.release()
+
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("primary closeWithTimeout call did not finish within 1s after release")
+	}
+
+	logText := logs.String()
+	if strings.Contains(logText, "level=WARN msg=\"closeWithTimeout suppression observed\"") {
+		t.Fatalf("logs = %q, want duplicate suppression below WARN", logText)
+	}
+	if !strings.Contains(logText, "level=INFO msg=\"closeWithTimeout suppression observed\"") {
+		t.Fatalf("logs = %q, want INFO duplicate-suppression log", logText)
+	}
+
+	stats := closeWithTimeoutStatsSnapshot()
+	if stats.Suppressed != 1 {
+		t.Fatalf("stats.Suppressed = %d, want 1", stats.Suppressed)
+	}
+	if stats.SuppressedDuplicate != 1 {
+		t.Fatalf("stats.SuppressedDuplicate = %d, want 1", stats.SuppressedDuplicate)
+	}
+	if stats.SuppressedBudget != 0 {
+		t.Fatalf("stats.SuppressedBudget = %d, want 0", stats.SuppressedBudget)
 	}
 }
 

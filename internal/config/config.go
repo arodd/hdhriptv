@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arodd/hdhriptv/internal/channels"
+	"github.com/arodd/hdhriptv/internal/netutil"
 	"github.com/arodd/hdhriptv/internal/playlist"
 	"github.com/robfig/cron/v3"
 	"github.com/spf13/pflag"
@@ -24,7 +26,6 @@ const (
 	defaultUPnPContentDirectoryUpdateIDCacheTTL = time.Second
 	defaultDVRLineupReloadTimeout               = 30 * time.Second
 	defaultTraditionalGuideStart                = 100
-	dynamicGuideStart                           = 10000
 	maxFFmpegInputBufferSize                    = 64 << 20
 
 	defaultCatalogSearchMaxTerms      = 12
@@ -34,8 +35,12 @@ const (
 	maxCatalogSearchMaxDisjunctsLimit = 128
 	maxCatalogSearchMaxTermRunesLimit = 256
 
-	defaultPlaylistSyncSourceConcurrency = 1
-	maxPlaylistSyncSourceConcurrency     = 16
+	defaultPlaylistSyncSourceConcurrency     = 1
+	maxPlaylistSyncSourceConcurrency         = 16
+	defaultInitialPlaylistSyncAttemptTimeout = 5 * time.Minute
+	defaultInitialPlaylistSyncRetryBudget    = 6 * time.Minute
+	observedProductionPlaylistRefreshFloor   = 3 * time.Minute
+	defaultSourceProfileFreshness            = 24 * time.Hour
 
 	defaultRecoveryFillerText                   = "Channel recovering..."
 	defaultFFmpegStartupProbeSizeBytes          = 1_000_000
@@ -60,6 +65,7 @@ type PlaylistSourceConfig struct {
 // Config carries runtime settings from CLI flags and environment variables.
 type Config struct {
 	PlaylistURL                          string
+	PlaylistMaxResponseBytes             int64
 	DBPath                               string
 	LogDir                               string
 	HTTPAddr                             string
@@ -79,6 +85,8 @@ type Config struct {
 	DeviceAuth                           string
 	RefreshSchedule                      string
 	PlaylistSyncSourceConcurrency        int
+	InitialPlaylistSyncAttemptTimeout    time.Duration
+	InitialPlaylistSyncRetryBudget       time.Duration
 	ReconcileDynamicRulePaged            bool
 	FFmpegPath                           string
 	FFprobePath                          string
@@ -110,12 +118,19 @@ type Config struct {
 	BufferFlushInterval                  time.Duration
 	BufferTSAlign188                     bool
 	StallDetect                          time.Duration
+	StallFailoverGrace                   time.Duration
 	StallHardDeadline                    time.Duration
+	StallTimingStrict                    bool
 	StallPolicy                          string
 	StallMaxFailovers                    int
 	CycleFailureMinHealth                time.Duration
+	SourceProfileFreshness               time.Duration
+	QualityFloorMinBitrateBPS            int64
+	QualityFloorMinResolution            int
+	QualityFloorMinFPS                   float64
 	RecoveryFillerEnabled                bool
 	RecoveryFillerMode                   string
+	RecoveryFillerGraceMode              string
 	RecoveryFillerInterval               time.Duration
 	RecoveryFillerText                   string
 	RecoveryFillerEnableAudio            bool
@@ -135,6 +150,7 @@ type Config struct {
 	ProbeInterval                        time.Duration
 	ProbeTimeout                         time.Duration
 	AdminBasicAuth                       string
+	AllowOpenAdmin                       bool
 	AdminJSONBodyLimitBytes              int64
 	DVRLineupReloadTimeout               time.Duration
 	RequestTimeout                       time.Duration
@@ -158,6 +174,7 @@ type Config struct {
 // RedactedConfig is safe for logs and startup output.
 type RedactedConfig struct {
 	PlaylistURLConfigured                bool     `json:"playlist_url_configured"`
+	PlaylistMaxResponseBytes             int64    `json:"playlist_max_response_bytes"`
 	DBPath                               string   `json:"db_path"`
 	LogDir                               string   `json:"log_dir"`
 	HTTPAddr                             string   `json:"http_addr"`
@@ -179,6 +196,8 @@ type RedactedConfig struct {
 	DeviceAuthConfigured                 bool     `json:"device_auth_configured"`
 	RefreshSchedule                      string   `json:"refresh_schedule,omitempty"`
 	PlaylistSyncSourceConcurrency        int      `json:"playlist_sync_source_concurrency"`
+	InitialPlaylistSyncAttemptTimeout    string   `json:"initial_playlist_sync_attempt_timeout"`
+	InitialPlaylistSyncRetryBudget       string   `json:"initial_playlist_sync_retry_budget"`
 	ReconcileDynamicRulePaged            bool     `json:"reconcile_dynamic_rule_paged"`
 	FFmpegPath                           string   `json:"ffmpeg_path"`
 	FFprobePath                          string   `json:"ffprobe_path"`
@@ -210,12 +229,19 @@ type RedactedConfig struct {
 	BufferFlushInterval                  string   `json:"buffer_flush_interval"`
 	BufferTSAlign188                     bool     `json:"buffer_ts_align_188"`
 	StallDetect                          string   `json:"stall_detect"`
+	StallFailoverGrace                   string   `json:"stall_failover_grace"`
 	StallHardDeadline                    string   `json:"stall_hard_deadline"`
+	StallTimingStrict                    bool     `json:"stall_timing_strict"`
 	StallPolicy                          string   `json:"stall_policy"`
 	StallMaxFailovers                    int      `json:"stall_max_failovers"`
 	CycleFailureMinHealth                string   `json:"cycle_failure_min_health"`
+	SourceProfileFreshness               string   `json:"source_profile_freshness"`
+	QualityFloorMinBitrateBPS            int64    `json:"quality_floor_min_bitrate_bps"`
+	QualityFloorMinResolution            int      `json:"quality_floor_min_resolution"`
+	QualityFloorMinFPS                   float64  `json:"quality_floor_min_fps"`
 	RecoveryFillerEnabled                bool     `json:"recovery_filler_enabled"`
 	RecoveryFillerMode                   string   `json:"recovery_filler_mode"`
+	RecoveryFillerGraceMode              string   `json:"recovery_filler_grace_mode"`
 	RecoveryFillerInterval               string   `json:"recovery_filler_interval"`
 	RecoveryFillerText                   string   `json:"recovery_filler_text"`
 	RecoveryFillerEnableAudio            bool     `json:"recovery_filler_enable_audio"`
@@ -235,6 +261,7 @@ type RedactedConfig struct {
 	ProbeInterval                        string   `json:"probe_interval"`
 	ProbeTimeout                         string   `json:"probe_timeout"`
 	AdminAuthConfigured                  bool     `json:"admin_auth_configured"`
+	AllowOpenAdmin                       bool     `json:"allow_open_admin"`
 	AdminJSONBodyLimitBytes              int64    `json:"admin_json_body_limit_bytes"`
 	DVRLineupReloadTimeout               string   `json:"dvr_lineup_reload_timeout"`
 	RequestTimeout                       string   `json:"request_timeout"`
@@ -256,6 +283,7 @@ type RedactedConfig struct {
 func (c Config) Redacted() RedactedConfig {
 	return RedactedConfig{
 		PlaylistURLConfigured:                strings.TrimSpace(c.PlaylistURL) != "",
+		PlaylistMaxResponseBytes:             c.PlaylistMaxResponseBytes,
 		DBPath:                               c.DBPath,
 		LogDir:                               c.LogDir,
 		HTTPAddr:                             c.HTTPAddr,
@@ -277,6 +305,8 @@ func (c Config) Redacted() RedactedConfig {
 		DeviceAuthConfigured:                 strings.TrimSpace(c.DeviceAuth) != "",
 		RefreshSchedule:                      c.RefreshSchedule,
 		PlaylistSyncSourceConcurrency:        c.PlaylistSyncSourceConcurrency,
+		InitialPlaylistSyncAttemptTimeout:    c.InitialPlaylistSyncAttemptTimeout.String(),
+		InitialPlaylistSyncRetryBudget:       c.InitialPlaylistSyncRetryBudget.String(),
 		ReconcileDynamicRulePaged:            c.ReconcileDynamicRulePaged,
 		FFmpegPath:                           c.FFmpegPath,
 		FFprobePath:                          c.FFprobePath,
@@ -308,12 +338,19 @@ func (c Config) Redacted() RedactedConfig {
 		BufferFlushInterval:                  c.BufferFlushInterval.String(),
 		BufferTSAlign188:                     c.BufferTSAlign188,
 		StallDetect:                          c.StallDetect.String(),
+		StallFailoverGrace:                   c.StallFailoverGrace.String(),
 		StallHardDeadline:                    c.StallHardDeadline.String(),
+		StallTimingStrict:                    c.StallTimingStrict,
 		StallPolicy:                          c.StallPolicy,
 		StallMaxFailovers:                    c.StallMaxFailovers,
 		CycleFailureMinHealth:                c.CycleFailureMinHealth.String(),
+		SourceProfileFreshness:               c.SourceProfileFreshness.String(),
+		QualityFloorMinBitrateBPS:            c.QualityFloorMinBitrateBPS,
+		QualityFloorMinResolution:            c.QualityFloorMinResolution,
+		QualityFloorMinFPS:                   c.QualityFloorMinFPS,
 		RecoveryFillerEnabled:                c.RecoveryFillerEnabled,
 		RecoveryFillerMode:                   c.RecoveryFillerMode,
+		RecoveryFillerGraceMode:              c.RecoveryFillerGraceMode,
 		RecoveryFillerInterval:               c.RecoveryFillerInterval.String(),
 		RecoveryFillerText:                   c.RecoveryFillerText,
 		RecoveryFillerEnableAudio:            c.RecoveryFillerEnableAudio,
@@ -333,6 +370,7 @@ func (c Config) Redacted() RedactedConfig {
 		ProbeInterval:                        c.ProbeInterval.String(),
 		ProbeTimeout:                         c.ProbeTimeout.String(),
 		AdminAuthConfigured:                  strings.TrimSpace(c.AdminBasicAuth) != "",
+		AllowOpenAdmin:                       c.AllowOpenAdmin,
 		AdminJSONBodyLimitBytes:              c.AdminJSONBodyLimitBytes,
 		DVRLineupReloadTimeout:               c.DVRLineupReloadTimeout.String(),
 		RequestTimeout:                       c.RequestTimeout.String(),
@@ -371,6 +409,7 @@ func Load(args []string) (Config, error) {
 
 	cfg := Config{
 		PlaylistURL:                          getenv("PLAYLIST_URL", ""),
+		PlaylistMaxResponseBytes:             getenvInt64("PLAYLIST_MAX_RESPONSE_BYTES", playlist.DefaultMaxResponseBytes),
 		DBPath:                               getenv("DB_PATH", "./hdhr-iptv.db"),
 		LogDir:                               getenv("LOG_DIR", defaultLogDir),
 		HTTPAddr:                             getenv("HTTP_ADDR", ":5004"),
@@ -388,12 +427,14 @@ func Load(args []string) (Config, error) {
 		DeviceAuth:                           getenv("DEVICE_AUTH", ""),
 		RefreshSchedule:                      refreshSchedule,
 		PlaylistSyncSourceConcurrency:        getenvInt("PLAYLIST_SYNC_SOURCE_CONCURRENCY", defaultPlaylistSyncSourceConcurrency),
+		InitialPlaylistSyncAttemptTimeout:    getenvDuration("INITIAL_PLAYLIST_SYNC_ATTEMPT_TIMEOUT", defaultInitialPlaylistSyncAttemptTimeout),
+		InitialPlaylistSyncRetryBudget:       getenvDuration("INITIAL_PLAYLIST_SYNC_RETRY_BUDGET", defaultInitialPlaylistSyncRetryBudget),
 		ReconcileDynamicRulePaged:            getenvBool("RECONCILE_DYNAMIC_RULE_PAGED", false),
 		FFmpegPath:                           getenv("FFMPEG_PATH", "ffmpeg"),
 		FFprobePath:                          getenv("FFPROBE_PATH", "ffprobe"),
 		StreamMode:                           getenv("STREAM_MODE", streamModeFFmpegCopy),
 		StartupTimeout:                       getenvDuration("STARTUP_TIMEOUT", 12*time.Second),
-		StartupRandomAccessRecoveryOnly:      getenvBool("STARTUP_RANDOM_ACCESS_RECOVERY_ONLY", true),
+		StartupRandomAccessRecoveryOnly:      getenvBool("STARTUP_RANDOM_ACCESS_RECOVERY_ONLY", false),
 		MinProbeBytes:                        getenvInt("MIN_PROBE_BYTES", 940),
 		MaxFailovers:                         getenvInt("MAX_FAILOVERS", 3),
 		FailoverTotalTimeout:                 getenvDuration("FAILOVER_TOTAL_TIMEOUT", 32*time.Second),
@@ -419,12 +460,19 @@ func Load(args []string) (Config, error) {
 		BufferFlushInterval:                  getenvDuration("BUFFER_PUBLISH_FLUSH_INTERVAL", 20*time.Millisecond),
 		BufferTSAlign188:                     getenvBool("BUFFER_TS_ALIGN_188", true),
 		StallDetect:                          getenvDuration("STALL_DETECT", 4*time.Second),
+		StallFailoverGrace:                   getenvDuration("STALL_FAILOVER_GRACE", 4*time.Second),
 		StallHardDeadline:                    getenvDuration("STALL_HARD_DEADLINE", 32*time.Second),
+		StallTimingStrict:                    getenvBool("STALL_TIMING_STRICT", false),
 		StallPolicy:                          getenv("STALL_POLICY", "failover_source"),
 		StallMaxFailovers:                    getenvInt("STALL_MAX_FAILOVERS_PER_STALL", 3),
 		CycleFailureMinHealth:                getenvDuration("CYCLE_FAILURE_MIN_HEALTH", 20*time.Second),
+		SourceProfileFreshness:               getenvDuration("SOURCE_PROFILE_FRESHNESS", defaultSourceProfileFreshness),
+		QualityFloorMinBitrateBPS:            int64(getenvInt("QUALITY_FLOOR_MIN_BITRATE_BPS", 0)),
+		QualityFloorMinResolution:            getenvInt("QUALITY_FLOOR_MIN_RESOLUTION", 0),
+		QualityFloorMinFPS:                   getenvFloat("QUALITY_FLOOR_MIN_FPS", 0),
 		RecoveryFillerEnabled:                getenvBool("RECOVERY_FILLER_ENABLED", true),
 		RecoveryFillerMode:                   getenv("RECOVERY_FILLER_MODE", "slate_av"),
+		RecoveryFillerGraceMode:              getenv("RECOVERY_FILLER_GRACE_MODE", "null"),
 		RecoveryFillerInterval:               getenvDuration("RECOVERY_FILLER_INTERVAL", 200*time.Millisecond),
 		RecoveryFillerText:                   getenv("RECOVERY_FILLER_TEXT", defaultRecoveryFillerText),
 		RecoveryFillerEnableAudio:            getenvBool("RECOVERY_FILLER_ENABLE_AUDIO", true),
@@ -444,6 +492,7 @@ func Load(args []string) (Config, error) {
 		ProbeInterval:                        getenvDuration("PROBE_INTERVAL", 0),
 		ProbeTimeout:                         getenvDuration("PROBE_TIMEOUT", 3*time.Second),
 		AdminBasicAuth:                       getenv("ADMIN_AUTH", ""),
+		AllowOpenAdmin:                       getenvBool("ALLOW_OPEN_ADMIN", false),
 		AdminJSONBodyLimitBytes:              getenvInt64("ADMIN_JSON_BODY_LIMIT_BYTES", 1<<20),
 		DVRLineupReloadTimeout:               getenvDuration("DVR_LINEUP_RELOAD_TIMEOUT", defaultDVRLineupReloadTimeout),
 		RequestTimeout:                       getenvDuration("REQUEST_TIMEOUT", 15*time.Second),
@@ -465,6 +514,7 @@ func Load(args []string) (Config, error) {
 
 	fs := pflag.NewFlagSet("hdhriptv", pflag.ContinueOnError)
 	fs.StringVar(&cfg.PlaylistURL, "playlist-url", cfg.PlaylistURL, "M3U playlist URL")
+	fs.Int64Var(&cfg.PlaylistMaxResponseBytes, "playlist-max-response-bytes", cfg.PlaylistMaxResponseBytes, "Maximum bytes accepted from one remote playlist response")
 	fs.StringArrayVar(
 		&cfg.playlistSourceSpecsRaw,
 		"playlist-source",
@@ -492,6 +542,8 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&cfg.DeviceAuth, "device-auth", cfg.DeviceAuth, "Device auth token")
 	fs.StringVar(&cfg.RefreshSchedule, "refresh-schedule", cfg.RefreshSchedule, "Playlist sync cron schedule (5-field or optional-seconds 6-field)")
 	fs.IntVar(&cfg.PlaylistSyncSourceConcurrency, "playlist-sync-source-concurrency", cfg.PlaylistSyncSourceConcurrency, "Bounded worker count for playlist source refreshes during all-source sync runs (1 keeps sequential behavior)")
+	fs.DurationVar(&cfg.InitialPlaylistSyncAttemptTimeout, "initial-playlist-sync-attempt-timeout", cfg.InitialPlaylistSyncAttemptTimeout, "Per-attempt timeout for the startup playlist sync")
+	fs.DurationVar(&cfg.InitialPlaylistSyncRetryBudget, "initial-playlist-sync-retry-budget", cfg.InitialPlaylistSyncRetryBudget, "Total retry budget for the startup playlist sync")
 	fs.BoolVar(&cfg.ReconcileDynamicRulePaged, "reconcile-dynamic-rule-paged", cfg.ReconcileDynamicRulePaged, "Enable paged catalog-filter sync for one-off dynamic reconcile rules (default false uses legacy slice mode)")
 	fs.DurationVar(&legacyRefreshInterval, "refresh-interval", legacyRefreshInterval, "Deprecated: playlist refresh interval duration (converted to --refresh-schedule when representable)")
 	fs.StringVar(&cfg.FFmpegPath, "ffmpeg-path", cfg.FFmpegPath, "Path to ffmpeg executable")
@@ -523,13 +575,20 @@ func Load(args []string) (Config, error) {
 	fs.IntVar(&cfg.BufferChunkBytes, "buffer-chunk-bytes", cfg.BufferChunkBytes, "Shared stream chunk publish size in bytes")
 	fs.DurationVar(&cfg.BufferFlushInterval, "buffer-publish-flush-interval", cfg.BufferFlushInterval, "Shared stream chunk flush interval")
 	fs.BoolVar(&cfg.BufferTSAlign188, "buffer-ts-align-188", cfg.BufferTSAlign188, "Align shared-stream chunk publishes to 188-byte MPEG-TS packet boundaries")
-	fs.DurationVar(&cfg.StallDetect, "stall-detect", cfg.StallDetect, "No-publish duration threshold before shared stream recovery")
-	fs.DurationVar(&cfg.StallHardDeadline, "stall-hard-deadline", cfg.StallHardDeadline, "Maximum recovery window after stall detection before closing session")
+	fs.DurationVar(&cfg.StallDetect, "stall-detect", cfg.StallDetect, "No-publish duration threshold before shared-session soft-gap protection starts")
+	fs.DurationVar(&cfg.StallFailoverGrace, "stall-failover-grace", cfg.StallFailoverGrace, "Grace after soft-gap detection for the current producer to resume before hard recovery (0 restores single-threshold behavior)")
+	fs.DurationVar(&cfg.StallHardDeadline, "stall-hard-deadline", cfg.StallHardDeadline, "Maximum source-replacement window after hard recovery begins")
+	fs.BoolVar(&cfg.StallTimingStrict, "stall-timing-strict", cfg.StallTimingStrict, "Reject unsafe ffmpeg timeout/reconnect and hard-failover timing combinations instead of warning")
 	fs.StringVar(&cfg.StallPolicy, "stall-policy", cfg.StallPolicy, "Shared stream stall policy: failover_source|restart_same|close_session")
 	fs.IntVar(&cfg.StallMaxFailovers, "stall-max-failovers-per-stall", cfg.StallMaxFailovers, "Maximum failover attempts per detected shared-session stall")
-	fs.DurationVar(&cfg.CycleFailureMinHealth, "cycle-failure-min-health", cfg.CycleFailureMinHealth, "Minimum healthy duration for recovery-selected sources before cycle-close failures are persisted (0 disables)")
+	fs.DurationVar(&cfg.CycleFailureMinHealth, "cycle-failure-min-health", cfg.CycleFailureMinHealth, "Continuous healthy-publication probation before initial or recovery source success is recorded (0 restores immediate success)")
+	fs.DurationVar(&cfg.SourceProfileFreshness, "source-profile-freshness", cfg.SourceProfileFreshness, "Freshness window for persisted source profiles before a post-graduation probe")
+	fs.Int64Var(&cfg.QualityFloorMinBitrateBPS, "quality-floor-min-bitrate-bps", cfg.QualityFloorMinBitrateBPS, "Minimum sustained source bitrate in bits/second before quality-floor recovery triggers (0 disables)")
+	fs.IntVar(&cfg.QualityFloorMinResolution, "quality-floor-min-resolution", cfg.QualityFloorMinResolution, "Minimum source video height in pixels before quality-floor recovery triggers (0 disables)")
+	fs.Float64Var(&cfg.QualityFloorMinFPS, "quality-floor-min-fps", cfg.QualityFloorMinFPS, "Minimum source frame rate before quality-floor recovery triggers (0 disables)")
 	fs.BoolVar(&cfg.RecoveryFillerEnabled, "recovery-filler-enabled", cfg.RecoveryFillerEnabled, "Enable recovery keepalive filler while shared sessions recover")
 	fs.StringVar(&cfg.RecoveryFillerMode, "recovery-filler-mode", cfg.RecoveryFillerMode, "Recovery keepalive mode: null|psi|slate_av")
+	fs.StringVar(&cfg.RecoveryFillerGraceMode, "recovery-filler-grace-mode", cfg.RecoveryFillerGraceMode, "Decoder-neutral keepalive mode used between stall detection and grace expiry before the full recovery filler starts: null|psi|none")
 	fs.DurationVar(&cfg.RecoveryFillerInterval, "recovery-filler-interval", cfg.RecoveryFillerInterval, "Interval between packet-based keepalive chunks (null/psi modes)")
 	fs.StringVar(&cfg.RecoveryFillerText, "recovery-filler-text", cfg.RecoveryFillerText, "Text rendered by slate_av recovery filler")
 	fs.BoolVar(&cfg.RecoveryFillerEnableAudio, "recovery-filler-enable-audio", cfg.RecoveryFillerEnableAudio, "Emit silent AAC audio in slate_av recovery filler mode")
@@ -549,6 +608,7 @@ func Load(args []string) (Config, error) {
 	fs.DurationVar(&cfg.ProbeInterval, "probe-interval", cfg.ProbeInterval, "Background source probe interval (0 to disable)")
 	fs.DurationVar(&cfg.ProbeTimeout, "probe-timeout", cfg.ProbeTimeout, "Per-source timeout for background probes")
 	fs.StringVar(&cfg.AdminBasicAuth, "admin-auth", cfg.AdminBasicAuth, "Admin basic auth in user:pass format")
+	fs.BoolVar(&cfg.AllowOpenAdmin, "allow-open-admin", cfg.AllowOpenAdmin, "Allow open admin routes on non-loopback listeners (insecure compatibility escape hatch)")
 	fs.Int64Var(&cfg.AdminJSONBodyLimitBytes, "admin-json-body-limit-bytes", cfg.AdminJSONBodyLimitBytes, "Maximum JSON request body bytes accepted by admin mutation endpoints")
 	fs.DurationVar(&cfg.DVRLineupReloadTimeout, "dvr-lineup-reload-timeout", cfg.DVRLineupReloadTimeout, "Timeout budget for coalesced DVR lineup reload runs triggered by admin lineup-changing mutations")
 	fs.DurationVar(&cfg.RequestTimeout, "request-timeout", cfg.RequestTimeout, "HTTP request timeout for metadata/admin routes (0 to disable)")
@@ -594,6 +654,42 @@ func Load(args []string) (Config, error) {
 	return cfg, nil
 }
 
+// FFmpegReconnectRecoveryBudget reports the bounded time that the shared
+// session should leave the current FFmpeg producer alive after its last live
+// publish. The calculation mirrors the generated input arguments: one
+// rw_timeout window plus at most reconnect_max_retries delays, with the delay
+// rounded up to the whole-second value passed to FFmpeg. A false bounded
+// result means reconnect retries are configured as unlimited.
+func (c Config) FFmpegReconnectRecoveryBudget(safetyMargin time.Duration) (budget time.Duration, bounded bool) {
+	mode := strings.ToLower(strings.TrimSpace(c.StreamMode))
+	if mode != streamModeFFmpegCopy && mode != streamModeFFmpegTranscode {
+		return 0, true
+	}
+	if c.FFmpegRWTimeout <= 0 {
+		return 0, true
+	}
+	if safetyMargin < 0 {
+		safetyMargin = 0
+	}
+
+	budget = c.FFmpegRWTimeout + safetyMargin
+	if !c.FFmpegReconnectEnabled || c.FFmpegReconnectMaxRetries == 0 {
+		return budget, true
+	}
+	if c.FFmpegReconnectMaxRetries < 0 {
+		return budget, false
+	}
+
+	delaySeconds := c.FFmpegReconnectDelayMax / time.Second
+	if c.FFmpegReconnectDelayMax%time.Second != 0 {
+		delaySeconds++
+	}
+	if delaySeconds > 0 {
+		budget += time.Duration(c.FFmpegReconnectMaxRetries) * delaySeconds * time.Second
+	}
+	return budget, true
+}
+
 func (c *Config) normalize() error {
 	c.PlaylistURL = strings.TrimSpace(c.PlaylistURL)
 	c.DBPath = strings.TrimSpace(c.DBPath)
@@ -614,6 +710,7 @@ func (c *Config) normalize() error {
 	if c.RecoveryFillerMode == "slate-av" {
 		c.RecoveryFillerMode = "slate_av"
 	}
+	c.RecoveryFillerGraceMode = strings.ToLower(strings.TrimSpace(c.RecoveryFillerGraceMode))
 	c.RecoveryFillerText = strings.TrimSpace(c.RecoveryFillerText)
 	c.SubscriberSlowPolicy = strings.ToLower(strings.TrimSpace(c.SubscriberSlowPolicy))
 	c.AutoPrioritizeWorkers = strings.ToLower(strings.TrimSpace(c.AutoPrioritizeWorkers))
@@ -654,6 +751,9 @@ func (c *Config) normalize() error {
 	if c.RecoveryFillerMode == "" {
 		c.RecoveryFillerMode = "slate_av"
 	}
+	if c.RecoveryFillerGraceMode == "" {
+		c.RecoveryFillerGraceMode = "null"
+	}
 	if c.RecoveryFillerText == "" {
 		c.RecoveryFillerText = defaultRecoveryFillerText
 	}
@@ -680,11 +780,8 @@ func (c *Config) normalize() error {
 	if c.TunerCount < 1 {
 		return fmt.Errorf("at least one enabled playlist source is required")
 	}
-	if c.TraditionalGuideStart < 1 {
-		return fmt.Errorf("traditional-guide-start must be at least 1")
-	}
-	if c.TraditionalGuideStart >= dynamicGuideStart {
-		return fmt.Errorf("traditional-guide-start must be less than %d", dynamicGuideStart)
+	if err := channels.ValidateTraditionalGuideStart(c.TraditionalGuideStart); err != nil {
+		return fmt.Errorf("traditional-guide-start %s", err)
 	}
 	if c.UPnPNotifyInterval < 0 {
 		return fmt.Errorf("upnp-notify-interval must be zero or positive")
@@ -700,11 +797,23 @@ func (c *Config) normalize() error {
 			return fmt.Errorf("refresh-schedule is invalid: %w", err)
 		}
 	}
+	if c.PlaylistMaxResponseBytes <= 0 {
+		return fmt.Errorf("playlist-max-response-bytes must be positive")
+	}
+	if c.PlaylistMaxResponseBytes > playlist.MaxResponseBytes {
+		return fmt.Errorf("playlist-max-response-bytes cannot exceed %d", playlist.MaxResponseBytes)
+	}
 	if c.PlaylistSyncSourceConcurrency < 1 {
 		return fmt.Errorf("playlist-sync-source-concurrency must be at least 1")
 	}
 	if c.PlaylistSyncSourceConcurrency > maxPlaylistSyncSourceConcurrency {
 		return fmt.Errorf("playlist-sync-source-concurrency cannot exceed %d", maxPlaylistSyncSourceConcurrency)
+	}
+	if c.InitialPlaylistSyncAttemptTimeout <= 0 {
+		return fmt.Errorf("initial-playlist-sync-attempt-timeout must be positive")
+	}
+	if c.InitialPlaylistSyncRetryBudget <= c.InitialPlaylistSyncAttemptTimeout {
+		return fmt.Errorf("initial-playlist-sync-retry-budget must be greater than initial-playlist-sync-attempt-timeout")
 	}
 	if c.StartupTimeout <= 0 {
 		return fmt.Errorf("startup-timeout must be positive")
@@ -773,8 +882,28 @@ func (c *Config) normalize() error {
 	if c.StallDetect <= 0 {
 		return fmt.Errorf("stall-detect must be positive")
 	}
+	if c.StallFailoverGrace < 0 {
+		return fmt.Errorf("stall-failover-grace must be zero or positive")
+	}
+	if c.StallFailoverGrace > time.Duration(1<<63-1)-c.StallDetect {
+		return fmt.Errorf("stall-detect plus stall-failover-grace overflows duration")
+	}
 	if c.StallHardDeadline <= 0 {
 		return fmt.Errorf("stall-hard-deadline must be positive")
+	}
+	if c.StallTimingStrict {
+		required, bounded := c.FFmpegReconnectRecoveryBudget(500 * time.Millisecond)
+		hardThreshold := c.StallDetect + c.StallFailoverGrace
+		if bounded && required > 0 && hardThreshold < required {
+			return fmt.Errorf(
+				"stall-detect plus stall-failover-grace (%s) must be at least the ffmpeg rw-timeout/reconnect budget (%s) when stall-timing-strict is enabled",
+				hardThreshold,
+				required,
+			)
+		}
+		if !bounded {
+			return fmt.Errorf("ffmpeg reconnect budget is unbounded when stall-timing-strict is enabled")
+		}
 	}
 	switch c.StallPolicy {
 	case "failover_source", "restart_same", "close_session":
@@ -787,13 +916,30 @@ func (c *Config) normalize() error {
 	if c.CycleFailureMinHealth < 0 {
 		return fmt.Errorf("cycle-failure-min-health must be zero or positive")
 	}
+	if c.SourceProfileFreshness <= 0 {
+		return fmt.Errorf("source-profile-freshness must be positive")
+	}
 	if c.RecoveryFillerInterval <= 0 {
 		return fmt.Errorf("recovery-filler-interval must be positive")
+	}
+	if c.QualityFloorMinBitrateBPS < 0 {
+		return fmt.Errorf("quality-floor-min-bitrate-bps must be zero or positive")
+	}
+	if c.QualityFloorMinResolution < 0 {
+		return fmt.Errorf("quality-floor-min-resolution must be zero or positive")
+	}
+	if c.QualityFloorMinFPS < 0 {
+		return fmt.Errorf("quality-floor-min-fps must be zero or positive")
 	}
 	switch c.RecoveryFillerMode {
 	case "null", "psi", "slate_av":
 	default:
 		return fmt.Errorf("invalid recovery-filler-mode %q", c.RecoveryFillerMode)
+	}
+	switch c.RecoveryFillerGraceMode {
+	case "null", "psi", "none":
+	default:
+		return fmt.Errorf("invalid recovery-filler-grace-mode %q", c.RecoveryFillerGraceMode)
 	}
 	if c.SubscriberJoinLag < 0 {
 		return fmt.Errorf("subscriber-join-lag-bytes must be zero or positive")
@@ -943,6 +1089,34 @@ func (c Config) DiscoveryAdvertisedTunerCount() int {
 // DiscoveryTunerCountCapped reports whether discovery is capped below internal capacity.
 func (c Config) DiscoveryTunerCountCapped() bool {
 	return c.TunerCount > maxDiscoveryTunerAdvertisedCount
+}
+
+// AdminSurfaceExposedNonLoopback reports whether any HTTP listener exposes the
+// admin/API surface beyond loopback-only scope.
+func (c Config) AdminSurfaceExposedNonLoopback() (bool, error) {
+	addrs := []struct {
+		name string
+		addr string
+	}{
+		{name: "http-addr", addr: c.HTTPAddr},
+	}
+	if strings.TrimSpace(c.LegacyHTTPAddr) != "" {
+		addrs = append(addrs, struct {
+			name string
+			addr string
+		}{name: "http-addr-legacy", addr: c.LegacyHTTPAddr})
+	}
+
+	for _, candidate := range addrs {
+		listenAddr, err := netutil.ParseListenAddress(candidate.addr)
+		if err != nil {
+			return false, fmt.Errorf("%s: %w", candidate.name, err)
+		}
+		if listenAddr.ExposesNonLoopback() {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func normalizeFFmpegSourceLogLevel(v string) string {

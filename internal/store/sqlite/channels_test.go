@@ -229,7 +229,7 @@ func TestListChannelsPaged(t *testing.T) {
 	}
 
 	enabledFalse := false
-	if _, err := store.UpdateChannel(ctx, created[2].ChannelID, nil, &enabledFalse, nil); err != nil {
+	if _, err := store.UpdateChannel(ctx, created[2].ChannelID, nil, &enabledFalse, nil, nil); err != nil {
 		t.Fatalf("UpdateChannel(disable) error = %v", err)
 	}
 
@@ -1251,6 +1251,167 @@ func TestReorderChannels(t *testing.T) {
 	}
 }
 
+func TestCreateChannelFromItemRejectsTraditionalGuideRangeOverlap(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+		{ItemKey: "src:limit:1", ChannelKey: "name:limit-one", Name: "Limit One", Group: "A", StreamURL: "http://example.com/limit-one.ts"},
+		{ItemKey: "src:limit:2", ChannelKey: "name:limit-two", Name: "Limit Two", Group: "A", StreamURL: "http://example.com/limit-two.ts"},
+	}); err != nil {
+		t.Fatalf("UpsertPlaylistItems() error = %v", err)
+	}
+
+	if _, err := store.CreateChannelFromItem(ctx, "src:limit:1", "", "", nil, channels.DynamicGuideStart-1); err != nil {
+		t.Fatalf("CreateChannelFromItem(first near boundary) error = %v, want nil", err)
+	}
+
+	if _, err := store.CreateChannelFromItem(ctx, "src:limit:2", "", "", nil, channels.DynamicGuideStart-1); err == nil {
+		t.Fatal("CreateChannelFromItem(second near boundary) error = nil, want overlap error")
+	} else if !strings.Contains(err.Error(), "overlaps dynamic guide range") {
+		t.Fatalf("CreateChannelFromItem(second near boundary) error = %q, want overlap context", err.Error())
+	}
+}
+
+func TestReorderChannelsRejectsTraditionalGuideRangeOverlap(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+		{ItemKey: "src:reorder:1", ChannelKey: "name:reorder-one", Name: "Reorder One", Group: "A", StreamURL: "http://example.com/reorder-one.ts"},
+		{ItemKey: "src:reorder:2", ChannelKey: "name:reorder-two", Name: "Reorder Two", Group: "A", StreamURL: "http://example.com/reorder-two.ts"},
+	}); err != nil {
+		t.Fatalf("UpsertPlaylistItems() error = %v", err)
+	}
+
+	first, err := store.CreateChannelFromItem(ctx, "src:reorder:1", "", "", nil, channels.TraditionalGuideStart)
+	if err != nil {
+		t.Fatalf("CreateChannelFromItem(first) error = %v", err)
+	}
+	second, err := store.CreateChannelFromItem(ctx, "src:reorder:2", "", "", nil, channels.TraditionalGuideStart)
+	if err != nil {
+		t.Fatalf("CreateChannelFromItem(second) error = %v", err)
+	}
+
+	if err := store.ReorderChannels(ctx, []int64{second.ChannelID, first.ChannelID}, channels.DynamicGuideStart-1); err == nil {
+		t.Fatal("ReorderChannels(overlap) error = nil, want overlap error")
+	} else if !strings.Contains(err.Error(), "overlaps dynamic guide range") {
+		t.Fatalf("ReorderChannels(overlap) error = %q, want overlap context", err.Error())
+	}
+
+	channelsList, err := store.ListChannels(ctx, false)
+	if err != nil {
+		t.Fatalf("ListChannels() error = %v", err)
+	}
+	if len(channelsList) != 2 {
+		t.Fatalf("len(ListChannels) = %d, want 2", len(channelsList))
+	}
+	if channelsList[0].ChannelID != first.ChannelID || channelsList[0].GuideNumber != "100" {
+		t.Fatalf("first channel after rejected reorder = %+v, want channel %d guide 100", channelsList[0], first.ChannelID)
+	}
+	if channelsList[1].ChannelID != second.ChannelID || channelsList[1].GuideNumber != "101" {
+		t.Fatalf("second channel after rejected reorder = %+v, want channel %d guide 101", channelsList[1], second.ChannelID)
+	}
+}
+
+func TestUpdateChannelQualityFloor(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+		{
+			ItemKey:    "src:news:floor",
+			ChannelKey: "tvg:floor",
+			Name:       "Floor",
+			Group:      "News",
+			StreamURL:  "http://example.com/floor.ts",
+		},
+	}); err != nil {
+		t.Fatalf("UpsertPlaylistItems() error = %v", err)
+	}
+	channel, err := store.CreateChannelFromItem(ctx, "src:news:floor", "", "", nil, 100)
+	if err != nil {
+		t.Fatalf("CreateChannelFromItem() error = %v", err)
+	}
+	if channel.QualityFloor != nil {
+		t.Fatalf("new channel QualityFloor = %+v, want nil (inherit global)", channel.QualityFloor)
+	}
+
+	bitrate := int64(1_500_000)
+	resolution := 720
+	updated, err := store.UpdateChannel(ctx, channel.ChannelID, nil, nil, nil, &channels.QualityFloor{
+		MinBitrateBPS: &bitrate,
+		MinResolution: &resolution,
+	})
+	if err != nil {
+		t.Fatalf("UpdateChannel(quality floor) error = %v", err)
+	}
+	if updated.QualityFloor == nil || updated.QualityFloor.MinBitrateBPS == nil || *updated.QualityFloor.MinBitrateBPS != 1_500_000 {
+		t.Fatalf("updated QualityFloor = %+v, want bitrate 1500000", updated.QualityFloor)
+	}
+	if updated.QualityFloor.MinResolution == nil || *updated.QualityFloor.MinResolution != 720 {
+		t.Fatalf("updated QualityFloor resolution = %+v, want 720", updated.QualityFloor.MinResolution)
+	}
+	if updated.QualityFloor.MinFPS != nil {
+		t.Fatalf("updated QualityFloor fps = %+v, want nil (inherit)", updated.QualityFloor.MinFPS)
+	}
+
+	byGuide, err := store.GetChannelByGuideNumber(ctx, updated.GuideNumber)
+	if err != nil {
+		t.Fatalf("GetChannelByGuideNumber() error = %v", err)
+	}
+	if byGuide.QualityFloor == nil || byGuide.QualityFloor.MinBitrateBPS == nil || *byGuide.QualityFloor.MinBitrateBPS != 1_500_000 {
+		t.Fatalf("GetChannelByGuideNumber() QualityFloor = %+v, want persisted bitrate", byGuide.QualityFloor)
+	}
+
+	listed, err := store.ListChannels(ctx, false)
+	if err != nil {
+		t.Fatalf("ListChannels() error = %v", err)
+	}
+	var found bool
+	for _, ch := range listed {
+		if ch.ChannelID == channel.ChannelID {
+			found = true
+			if ch.QualityFloor == nil || ch.QualityFloor.MinResolution == nil || *ch.QualityFloor.MinResolution != 720 {
+				t.Fatalf("ListChannels() QualityFloor = %+v, want persisted resolution", ch.QualityFloor)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("ListChannels() did not include the updated channel")
+	}
+
+	cleared, err := store.UpdateChannel(ctx, channel.ChannelID, nil, nil, nil, &channels.QualityFloor{})
+	if err != nil {
+		t.Fatalf("UpdateChannel(clear floor) error = %v", err)
+	}
+	if !cleared.QualityFloor.IsEmpty() {
+		t.Fatalf("cleared QualityFloor = %+v, want empty (inherit)", cleared.QualityFloor)
+	}
+	byGuide, err = store.GetChannelByGuideNumber(ctx, updated.GuideNumber)
+	if err != nil {
+		t.Fatalf("GetChannelByGuideNumber(cleared) error = %v", err)
+	}
+	if byGuide.QualityFloor != nil {
+		t.Fatalf("GetChannelByGuideNumber(cleared) QualityFloor = %+v, want nil", byGuide.QualityFloor)
+	}
+}
+
 func TestUpdateChannelAndSource(t *testing.T) {
 	ctx := context.Background()
 
@@ -1279,7 +1440,7 @@ func TestUpdateChannelAndSource(t *testing.T) {
 
 	guideName := "News Prime"
 	enabled := false
-	updatedChannel, err := store.UpdateChannel(ctx, channel.ChannelID, &guideName, &enabled, nil)
+	updatedChannel, err := store.UpdateChannel(ctx, channel.ChannelID, &guideName, &enabled, nil, nil)
 	if err != nil {
 		t.Fatalf("UpdateChannel() error = %v", err)
 	}
@@ -1306,7 +1467,7 @@ func TestUpdateChannelAndSource(t *testing.T) {
 		t.Fatal("updated source enabled = true, want false")
 	}
 
-	if _, err := store.UpdateChannel(ctx, 999, &guideName, nil, nil); !errors.Is(err, channels.ErrChannelNotFound) {
+	if _, err := store.UpdateChannel(ctx, 999, &guideName, nil, nil, nil); !errors.Is(err, channels.ErrChannelNotFound) {
 		t.Fatalf("UpdateChannel(missing) error = %v, want ErrChannelNotFound", err)
 	}
 	if _, err := store.UpdateSource(ctx, channel.ChannelID, 999, &enabled); !errors.Is(err, channels.ErrSourceNotFound) {
@@ -1481,6 +1642,7 @@ func TestCreateAndUpdateChannelDynamicRule(t *testing.T) {
 			SourceIDs:   []int64{4, 4, 0, -5},
 			SearchQuery: "fox",
 		},
+		nil,
 	)
 	if err != nil {
 		t.Fatalf("UpdateChannel(dynamic rule) error = %v", err)
@@ -1516,6 +1678,7 @@ func TestCreateAndUpdateChannelDynamicRule(t *testing.T) {
 			SearchQuery: "fox",
 			SearchRegex: true,
 		},
+		nil,
 	)
 	if err != nil {
 		t.Fatalf("UpdateChannel(dynamic regex rule) error = %v", err)
@@ -1673,6 +1836,7 @@ func TestChannelDynamicRuleSearchRegexValidationRejectsInvalidPatterns(t *testin
 			SearchQuery: "([",
 			SearchRegex: true,
 		},
+		nil,
 	); err == nil || !strings.Contains(strings.ToLower(err.Error()), "invalid regex pattern") {
 		t.Fatalf("UpdateChannel(enable invalid regex dynamic rule) error = %v, want invalid regex pattern validation error", err)
 	}

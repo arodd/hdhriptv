@@ -139,6 +139,52 @@ func TestJellyfinProviderReloadDeviceLineupUsesHostOverride(t *testing.T) {
 	}
 }
 
+func TestJellyfinProviderPreflightSelectsHostWithoutRefreshSideEffects(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	var postCalls int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/System/Configuration/livetv":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"TunerHosts": [
+					{"Id":"host-hdhr","Type":"hdhomerun","DeviceId":"8F07FDC6"},
+					{"Id":"host-other","Type":"hdhomerun","DeviceId":"OTHER"}
+				]
+			}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/LiveTv/TunerHosts":
+			postCalls++
+			http.Error(w, "unexpected refresh side effect", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	provider := NewJellyfinProvider(InstanceConfig{
+		Provider:         ProviderJellyfin,
+		BaseURL:          srv.URL,
+		JellyfinAPIToken: "token-abc",
+	}, srv.Client())
+
+	result, err := provider.Preflight(ctx, "8F07FDC6")
+	if err != nil {
+		t.Fatalf("Preflight() error = %v", err)
+	}
+	if got, want := result.SelectedTunerHostID, "host-hdhr"; got != want {
+		t.Fatalf("result.SelectedTunerHostID = %q, want %q", got, want)
+	}
+	if got, want := result.TunerHostCount, 2; got != want {
+		t.Fatalf("result.TunerHostCount = %d, want %d", got, want)
+	}
+	if postCalls != 0 {
+		t.Fatalf("POST /LiveTv/TunerHosts call count = %d, want 0 during preflight", postCalls)
+	}
+}
+
 func TestJellyfinProviderReloadDeviceLineupFailsWhenHostAmbiguous(t *testing.T) {
 	t.Parallel()
 

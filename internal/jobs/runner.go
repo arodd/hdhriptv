@@ -160,7 +160,7 @@ func (r *Runner) run(ctx context.Context, jobName, triggeredBy string, runID, st
 			)
 		}
 
-		_, _, summary := runCtx.beginFinalization()
+		progressCur, progressMax, summary := runCtx.beginFinalization()
 
 		// Release runner locks before persisting terminal state so IsRunning()
 		// cannot outlive a non-running persisted status.
@@ -174,6 +174,8 @@ func (r *Runner) run(ctx context.Context, jobName, triggeredBy string, runID, st
 			status,
 			errText,
 			summary,
+			progressCur,
+			progressMax,
 			finishedAt.Unix(),
 		)
 		duration := finishedAt.Sub(startedAt)
@@ -190,6 +192,20 @@ func (r *Runner) run(ctx context.Context, jobName, triggeredBy string, runID, st
 				"error", finishErr,
 			)
 			return
+		}
+		if status == StatusSuccess && triggeredBy == TriggerSchedule {
+			if tracker, ok := r.store.(ScheduledSuccessStore); ok {
+				if err := tracker.RecordScheduledSuccess(context.Background(), jobName, finishedAt.Unix()); err != nil {
+					r.logWarn(
+						"job scheduled success persistence failed",
+						"run_id", runID,
+						"job_name", jobName,
+						"triggered_by", triggeredBy,
+						"error", err,
+					)
+				}
+			}
+			observeScheduledRunSuccess(jobName, finishedAt)
 		}
 		fields := []any{
 			"run_id", runID,

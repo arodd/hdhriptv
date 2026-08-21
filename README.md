@@ -178,6 +178,17 @@ Build and publish the same multi-arch image flow used in GitLab CI from your loc
 make release-local REGISTRY_IMAGE=registry.example.com/org/hdhriptv IMAGE_TAG=latest
 ```
 
+`release-local` now uses the same pinned `BINFMT_IMAGE` validation as the main
+release workflow. The default helper image is already pinned; if you override
+it, use an explicit version tag or digest instead of a floating ref such as
+`:latest`.
+
+For a private registry shortcut, copy `Makefile.local.example` to the ignored
+`Makefile.local`, set `INTERNAL_REGISTRY_IMAGE`, commit the tracked worktree,
+then run `make release-local-internal`. Private registry coordinates stay out
+of the public Makefile, and the shortcut defaults to the immutable
+`git-<12-character commit>` image tag instead of `latest`.
+
 ### Run on Windows
 
 1. Download the Windows binary release (`hdhriptv-windows-amd64.exe`).
@@ -216,22 +227,46 @@ The most common settings are listed below. For the full reference including all 
 | Flag | Environment Variable | Default | Notes |
 | --- | --- | --- | --- |
 | `--playlist-url` | `PLAYLIST_URL` | empty | M3U playlist URL. If empty, no automatic refresh runs. |
+| `--playlist-max-response-bytes` | `PLAYLIST_MAX_RESPONSE_BYTES` | `67108864` | Per-source remote playlist response cap. |
 | `--db-path` | `DB_PATH` | `./hdhr-iptv.db` | SQLite file location. |
 | `--http-addr` | `HTTP_ADDR` | `:5004` | Primary HTTP listener. |
 | `--http-addr-legacy` | `HTTP_ADDR_LEGACY` | empty | Optional second listener, often `:80`. |
 | `--tuner-count` | `TUNER_COUNT` | `2` | Max concurrent stream sessions. |
-| `--traditional-guide-start` | `TRADITIONAL_GUIDE_START` | `100` | First guide number assigned to traditional channels. Must be between `1` and `9999`. Existing traditional channels are renumbered on startup when this value changes. |
+| `--traditional-guide-start` | `TRADITIONAL_GUIDE_START` | `100` | First guide number assigned to traditional channels. Must be between `1` and `9999`, and startup rejects values whose effective traditional guide range would overlap the reserved dynamic guide range (`10000+`). Existing traditional channels are renumbered on startup when this value changes. |
 | `--friendly-name` | `FRIENDLY_NAME` | `HDHR IPTV` | Displayed in discover payloads and DVR UIs. |
 | `--stream-mode` | `STREAM_MODE` | `ffmpeg-copy` | `direct`, `ffmpeg-copy`, `ffmpeg-transcode`. |
 | `--ffmpeg-path` | `FFMPEG_PATH` | `ffmpeg` | Executable used for ffmpeg stream modes. |
 | `--ffprobe-path` | `FFPROBE_PATH` | `ffprobe` | Executable used by auto-prioritize analysis and shared-session stream profile probes. |
-| `--admin-auth` | `ADMIN_AUTH` | empty | `user:pass` format. If empty, admin routes are open. |
+| `--admin-auth` | `ADMIN_AUTH` | empty | `user:pass` format. Required by default when any HTTP listener is non-loopback. |
+| `--allow-open-admin` | `ALLOW_OPEN_ADMIN` | `false` | Temporary insecure compatibility escape hatch for non-loopback listeners without `ADMIN_AUTH`. |
 | `--refresh-schedule` | `REFRESH_SCHEDULE` | empty | Cron expression for playlist sync. |
+| `--initial-playlist-sync-attempt-timeout` | `INITIAL_PLAYLIST_SYNC_ATTEMPT_TIMEOUT` | `5m` | Per-attempt startup playlist-sync timeout. |
+| `--initial-playlist-sync-retry-budget` | `INITIAL_PLAYLIST_SYNC_RETRY_BUDGET` | `6m` | Total startup playlist-sync retry budget. |
 | `--upnp-enabled` | `UPNP_ENABLED` | `true` | Enable UPnP/SSDP discovery on UDP `1900`. |
+| `--stall-detect` | `STALL_DETECT` | `4s` | Soft no-publish threshold that starts subscriber filler without canceling the producer. |
+| `--stall-failover-grace` | `STALL_FAILOVER_GRACE` | `4s` | Additional producer/FFmpeg reconnect grace before hard recovery; `0` restores legacy behavior. |
+| `--stall-timing-strict` | `STALL_TIMING_STRICT` | `false` | Reject timeout/reconnect settings whose bounded FFmpeg recovery budget exceeds the combined hard-failover threshold. |
 | `--stall-policy` | `STALL_POLICY` | `failover_source` | `failover_source`, `restart_same`, `close_session`. |
 | `--recovery-filler-mode` | `RECOVERY_FILLER_MODE` | `slate_av` | `null`, `psi`, or `slate_av` (decodable A/V filler). |
+| `--recovery-filler-grace-mode` | `RECOVERY_FILLER_GRACE_MODE` | `null` | Decoder-neutral filler (`null`/`psi`) during the stall-failover grace window; `none` starts the full filler immediately. |
+| `--quality-floor-min-bitrate-bps` | `QUALITY_FLOOR_MIN_BITRATE_BPS` | `0` | Minimum sustained source bitrate before quality-floor recovery triggers (0 disables; per-channel/dynamic-block overrides via `quality_floor`). |
+| `--quality-floor-min-resolution` | `QUALITY_FLOOR_MIN_RESOLUTION` | `0` | Minimum source video height in pixels before quality-floor recovery triggers (0 disables). |
+| `--quality-floor-min-fps` | `QUALITY_FLOOR_MIN_FPS` | `0` | Minimum source frame rate before quality-floor recovery triggers (0 disables). |
+| `--source-profile-freshness` | `SOURCE_PROFILE_FRESHNESS` | `24h` | Persisted profile freshness before a new post-graduation ffprobe. |
 | `--enable-metrics` | `ENABLE_METRICS` | `false` | Enables `/metrics` Prometheus endpoint. |
 | `--log-level` | `LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error`. |
+
+Upgrade note: initial ffmpeg + `slate_av` startup now uses the same
+audio/video and random-access admission contract as recovery, and source health
+success is recorded only after the 20-second probation window. Set
+`STARTUP_RANDOM_ACCESS_RECOVERY_ONLY=true`, `CYCLE_FAILURE_MIN_HEALTH=0`, or
+`STALL_FAILOVER_GRACE=0` only as targeted compatibility rollbacks. See
+[docs/RECOVERY.md](docs/RECOVERY.md) for timing and rollout guidance.
+Short sessions that remain healthy through subscriber-free idle teardown record
+a `clean_idle` success after the smaller of the probation and idle windows,
+floored at half the probation window (10 seconds with defaults). This lets
+healthy shorter viewing clear stale source failure state without letting a
+two-second surf followed by the five-second idle timer launder early failures.
 
 ## Documentation
 

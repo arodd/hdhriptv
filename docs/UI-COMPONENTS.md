@@ -2,6 +2,11 @@
 
 The admin UI is a set of server-rendered HTML pages that provide full management of HDHR IPTV's channels, sources, tuners, DVR integration, and automation jobs. All pages are protected by HTTP Basic Auth and served under the `/ui/` prefix.
 
+## Quality Floor Editors
+
+`/ui/channels/{channelID}` and `/ui/dynamic-channels/{queryID}` each include a Quality Floor editor (min bitrate bps, min resolution px, min fps). Blank fields inherit the global `QUALITY_FLOOR_*` settings; `0` disables that floor at the channel/block level; "Clear to Inherit" resets all three. Saving sends `quality_floor` with the existing PATCH payload; for dynamic blocks the floor applies to every generated channel on the next dynamic sync. A hint line shows the active override or "Inheriting global quality floor".
+
+
 ## Technology Stack
 
 | Layer | Choice |
@@ -295,7 +300,9 @@ Route registration happens in `admin_routes.go:259-274`.
 
 3. **Sync Behavior and Schedule** — Sync mode selector (configured_only / mirror_device), cron expression input, enable scheduled sync checkbox, pre-sync refresh checkbox. Dry-run Preview / Sync All Channels Now / Pull Associations from DVR action buttons.
 
-4. **Sync Results** — Key-value card grid showing sync statistics (updated/cleared counts), warnings in a `<pre>` block, and patch preview JSON.
+4. **Sync Results** — Key-value card grid showing forward-sync statistics (updated/cleared counts), warnings in a `<pre>` block, and patch preview JSON.
+
+5. **Reverse Sync Results** — Separate key-value card grid for reverse-sync runs (lineup, imported/unchanged counts, missing mapping counters, warnings) so reverse-sync status does not overwrite forward-sync history in the UI.
 
 **API endpoints used:**
 - `GET /api/admin/dvr` — get current config state
@@ -483,7 +490,7 @@ Most pages use a local `api()` wrapper; `tuners.html` uses dedicated `fetch()` h
 | Catalog search query & group filters | In-memory `state.q`, `state.catalogGroups` | Lost on refresh |
 | Tuner auto-refresh toggle | In-memory checkbox state | Defaults to on (`checked`) on each load |
 | Tuner search query & filters | In-memory `uiState.searchQuery`, `uiState.quickFilter` | Lost on refresh |
-| DVR config / lineups / sync results | In-memory `state` object | Lost on refresh; reloaded from `GET /api/admin/dvr` |
+| DVR config / lineups / sync results | In-memory `state` object (`lastSync`, `lastReverseSync`, latest run results) | Lost on refresh; reloaded from `GET /api/admin/dvr` |
 | Automation form fields | Direct DOM element values (no `state` object) | Lost on refresh; reloaded from `GET /api/admin/automation` |
 | Polling timer IDs | In-memory (`pollTimer`, `setInterval` ID) | Cleared on page unload |
 | Channel Detail sources | In-memory `state.sources` | Lost on refresh |

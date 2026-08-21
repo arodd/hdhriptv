@@ -102,3 +102,32 @@ func TestSettingsHelpers(t *testing.T) {
 		t.Fatalf("GetSetting(does.not.exist) error = %v, want sql.ErrNoRows", err)
 	}
 }
+
+func TestScheduledSuccessHelpers(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	got, err := store.LatestScheduledSuccess(ctx, "playlist_sync")
+	if err != nil {
+		t.Fatalf("LatestScheduledSuccess(empty) error = %v", err)
+	}
+	if got != 0 {
+		t.Fatalf("LatestScheduledSuccess(empty) = %d, want 0", got)
+	}
+
+	if err := store.RecordScheduledSuccess(ctx, "playlist_sync", 1234); err != nil {
+		t.Fatalf("RecordScheduledSuccess() error = %v", err)
+	}
+	got, err = store.LatestScheduledSuccess(ctx, "playlist_sync")
+	if err != nil {
+		t.Fatalf("LatestScheduledSuccess() error = %v", err)
+	}
+	if got != 1234 {
+		t.Fatalf("LatestScheduledSuccess() = %d, want 1234", got)
+	}
+}

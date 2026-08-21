@@ -24,6 +24,11 @@ type JellyfinProvider struct {
 	client          *http.Client
 }
 
+type JellyfinPreflightResult struct {
+	SelectedTunerHostID string
+	TunerHostCount      int
+}
+
 func NewJellyfinProvider(instance InstanceConfig, client *http.Client) *JellyfinProvider {
 	baseURL := strings.TrimSpace(instance.BaseURL)
 	if baseURL == "" {
@@ -88,6 +93,26 @@ func (p *JellyfinProvider) RedownloadGuideLineup(context.Context, string) error 
 	// Jellyfin has no lineup-scoped guide redownload endpoint analogous to
 	// Channels DVR's PUT /dvr/lineups/{lineupID}.
 	return nil
+}
+
+func (p *JellyfinProvider) Preflight(ctx context.Context, deviceID string) (JellyfinPreflightResult, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return JellyfinPreflightResult{}, fmt.Errorf("%w: hdhr device id is required", ErrDVRSyncConfig)
+	}
+
+	liveTVConfig, err := p.getLiveTVConfig(ctx)
+	if err != nil {
+		return JellyfinPreflightResult{}, err
+	}
+	targetHost, err := p.selectTunerHost(deviceID, liveTVConfig.TunerHosts)
+	if err != nil {
+		return JellyfinPreflightResult{}, err
+	}
+	return JellyfinPreflightResult{
+		SelectedTunerHostID: strings.TrimSpace(stringValue(targetHost["Id"])),
+		TunerHostCount:      len(liveTVConfig.TunerHosts),
+	}, nil
 }
 
 type jellyfinLiveTVConfig struct {

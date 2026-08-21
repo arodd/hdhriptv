@@ -3,6 +3,7 @@ package stream
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"runtime"
 	"strings"
@@ -294,6 +295,69 @@ func TestPumpRunCancelRepeatedSourceCloseDoesNotCreateUnboundedGoroutines(t *tes
 	}
 }
 
+func TestPumpRunWaitForSourceCloseReturnsCloseError(t *testing.T) {
+	ring := NewChunkRing(16)
+	pump := NewPump(PumpConfig{
+		ChunkBytes:           4,
+		PublishFlushInterval: 5 * time.Second,
+		WaitForSourceClose:   true,
+	}, ring)
+
+	wantErr := errors.New("close failed")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	err := pump.Run(ctx, &closeErrorReadCloser{
+		reader:   strings.NewReader("abcd"),
+		closeErr: wantErr,
+	})
+	if err == nil {
+		t.Fatal("Run() error = nil, want close error")
+	}
+
+	var closeErr *pumpSourceCloseError
+	if !errors.As(err, &closeErr) {
+		t.Fatalf("Run() error = %T, want *pumpSourceCloseError", err)
+	}
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Run() error = %v, want wrapped close error %v", err, wantErr)
+	}
+}
+
+func TestPumpRunWaitForSourceCloseNormalizesCanceledSignalKilled(t *testing.T) {
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+
+	ring := NewChunkRing(16)
+	pump := NewPump(PumpConfig{
+		ChunkBytes:           4,
+		PublishFlushInterval: 5 * time.Second,
+		WaitForSourceClose:   true,
+	}, ring)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- pump.Run(ctx, &signalKilledCloseReadCloser{blockCh: blockCh})
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		var closeErr *pumpSourceCloseError
+		if errors.As(err, &closeErr) {
+			t.Fatalf("Run() error = %v, did not expect pumpSourceCloseError wrapper on canceled signal-killed close", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run() did not return within 1s after cancel")
+	}
+}
+
 // blockingCloseReadCloser is a synthetic io.ReadCloser whose Read blocks
 // until ctx or close, and whose Close blocks until blockCh is closed.
 type blockingCloseReadCloser struct {
@@ -309,6 +373,38 @@ func (r *blockingCloseReadCloser) Read(p []byte) (int, error) {
 func (r *blockingCloseReadCloser) Close() error {
 	<-r.blockCh
 	return nil
+}
+
+type closeErrorReadCloser struct {
+	reader   io.Reader
+	closeErr error
+}
+
+func (r *closeErrorReadCloser) Read(p []byte) (int, error) {
+	if r == nil || r.reader == nil {
+		return 0, io.EOF
+	}
+	return r.reader.Read(p)
+}
+
+func (r *closeErrorReadCloser) Close() error {
+	if r == nil {
+		return nil
+	}
+	return r.closeErr
+}
+
+type signalKilledCloseReadCloser struct {
+	blockCh chan struct{}
+}
+
+func (r *signalKilledCloseReadCloser) Read([]byte) (int, error) {
+	<-r.blockCh
+	return 0, io.EOF
+}
+
+func (r *signalKilledCloseReadCloser) Close() error {
+	return errors.New("signal: killed")
 }
 
 func BenchmarkPumpRun(b *testing.B) {

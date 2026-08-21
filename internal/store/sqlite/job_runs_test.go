@@ -34,7 +34,7 @@ func TestJobRunLifecycle(t *testing.T) {
 	}
 
 	finishedAt := time.Now().UTC().Unix()
-	if err := store.FinishRun(ctx, runID, jobs.StatusSuccess, "", "all good", finishedAt); err != nil {
+	if err := store.FinishRun(ctx, runID, jobs.StatusSuccess, "", "all good", 3, 10, finishedAt); err != nil {
 		t.Fatalf("FinishRun() error = %v", err)
 	}
 
@@ -77,7 +77,7 @@ func TestListRunsAndValidation(t *testing.T) {
 		t.Fatalf("CreateRun(runB) error = %v", err)
 	}
 
-	if err := store.FinishRun(ctx, runA, jobs.StatusError, "failed", "bad stream", 101); err != nil {
+	if err := store.FinishRun(ctx, runA, jobs.StatusError, "failed", "bad stream", 0, 0, 101); err != nil {
 		t.Fatalf("FinishRun(runA) error = %v", err)
 	}
 	if err := store.FinishRun(
@@ -86,6 +86,8 @@ func TestListRunsAndValidation(t *testing.T) {
 		jobs.StatusSuccess,
 		"",
 		"channels=1 analyzed=1 analysis_errors=2 analysis_error_buckets=http_429:2",
+		0,
+		0,
 		201,
 	); err != nil {
 		t.Fatalf("FinishRun(runB) error = %v", err)
@@ -113,7 +115,7 @@ func TestListRunsAndValidation(t *testing.T) {
 		t.Fatalf("playlist runs = %+v, want only runA", playlistRuns)
 	}
 
-	if err := store.FinishRun(ctx, runA, "invalid_status", "", "", 999); err == nil {
+	if err := store.FinishRun(ctx, runA, "invalid_status", "", "", 0, 0, 999); err == nil {
 		t.Fatal("FinishRun(invalid_status) expected error")
 	}
 	if err := store.UpdateRunProgress(ctx, 999999, 1, 2, "x"); err != sql.ErrNoRows {
@@ -137,7 +139,7 @@ func TestUpdateRunProgressRejectsTerminalRun(t *testing.T) {
 	if err := store.UpdateRunProgress(ctx, runID, 2, 5, "in-flight summary"); err != nil {
 		t.Fatalf("UpdateRunProgress(running) error = %v", err)
 	}
-	if err := store.FinishRun(ctx, runID, jobs.StatusError, "failure", "terminal summary", time.Now().UTC().Unix()); err != nil {
+	if err := store.FinishRun(ctx, runID, jobs.StatusError, "failure", "terminal summary", 2, 5, time.Now().UTC().Unix()); err != nil {
 		t.Fatalf("FinishRun() error = %v", err)
 	}
 

@@ -410,6 +410,79 @@ func TestRateLimitByIPTrustedProxyMalformedHeadersFallbackToRemoteAddr(t *testin
 	}
 }
 
+func TestPublicRequestSchemeHostTrustedProxyUsesForwardedHeaders(t *testing.T) {
+	t.Parallel()
+
+	req := httptest.NewRequest(http.MethodGet, "http://internal.service/discover.json", nil)
+	req.Host = "internal.service:5004"
+	req.RemoteAddr = "10.0.0.10:12345"
+	req.Header.Set("Forwarded", `for=203.0.113.10;host=hdhr.example;proto=https`)
+
+	scheme, host := PublicRequestSchemeHost(req, []string{"10.0.0.0/8"})
+	if scheme != "https" {
+		t.Fatalf("scheme = %q, want https", scheme)
+	}
+	if host != "hdhr.example" {
+		t.Fatalf("host = %q, want hdhr.example", host)
+	}
+}
+
+func TestPublicRequestSchemeHostTrustedProxyFallsBackToXForwardedHeaders(t *testing.T) {
+	t.Parallel()
+
+	req := httptest.NewRequest(http.MethodGet, "http://internal.service/discover.json", nil)
+	req.Host = "internal.service:5004"
+	req.RemoteAddr = "10.0.0.11:12345"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-Host", "proxy.example:8443")
+
+	scheme, host := PublicRequestSchemeHost(req, []string{"10.0.0.0/8"})
+	if scheme != "https" {
+		t.Fatalf("scheme = %q, want https", scheme)
+	}
+	if host != "proxy.example:8443" {
+		t.Fatalf("host = %q, want proxy.example:8443", host)
+	}
+}
+
+func TestPublicRequestSchemeHostIgnoresForwardedHeadersFromUntrustedPeer(t *testing.T) {
+	t.Parallel()
+
+	req := httptest.NewRequest(http.MethodGet, "http://internal.service/discover.json", nil)
+	req.Host = "internal.service:5004"
+	req.RemoteAddr = "192.0.2.10:12345"
+	req.Header.Set("Forwarded", `for=203.0.113.10;host=spoofed.example;proto=https`)
+	req.Header.Set("X-Forwarded-Host", "spoofed.example")
+	req.Header.Set("X-Forwarded-Proto", "https")
+
+	scheme, host := PublicRequestSchemeHost(req, []string{"10.0.0.0/8"})
+	if scheme != "http" {
+		t.Fatalf("scheme = %q, want http", scheme)
+	}
+	if host != "internal.service:5004" {
+		t.Fatalf("host = %q, want internal.service:5004", host)
+	}
+}
+
+func TestPublicRequestSchemeHostMalformedForwardedFallsBackDirect(t *testing.T) {
+	t.Parallel()
+
+	req := httptest.NewRequest(http.MethodGet, "http://internal.service/discover.json", nil)
+	req.Host = "internal.service:5004"
+	req.RemoteAddr = "10.0.0.12:12345"
+	req.Header.Set("Forwarded", `for=203.0.113.10;host=bad host;proto=https`)
+	req.Header.Set("X-Forwarded-Host", "proxy.example")
+	req.Header.Set("X-Forwarded-Proto", "https")
+
+	scheme, host := PublicRequestSchemeHost(req, []string{"10.0.0.0/8"})
+	if scheme != "http" {
+		t.Fatalf("scheme = %q, want http", scheme)
+	}
+	if host != "internal.service:5004" {
+		t.Fatalf("host = %q, want internal.service:5004", host)
+	}
+}
+
 func TestIPLimiterStoreStatsLoggerRunsOutsideMutex(t *testing.T) {
 	store := newIPLimiterStore(10, 2, RateLimitByIPConfig{
 		IdleTTL:      time.Minute,

@@ -420,6 +420,52 @@ func (r clientIdentityResolver) rateLimitKey(req *http.Request) string {
 	return fallback
 }
 
+// PublicRequestSchemeHost returns the externally visible scheme/host for a
+// request. Forwarded host/scheme headers are honored only when the immediate
+// peer IP is trusted.
+func PublicRequestSchemeHost(req *http.Request, trustedProxyCIDRs []string) (string, string) {
+	return newClientIdentityResolver(trustedProxyCIDRs).publicSchemeHost(req)
+}
+
+func (r clientIdentityResolver) publicSchemeHost(req *http.Request) (string, string) {
+	scheme := directRequestScheme(req)
+	host := directRequestHost(req)
+	if req == nil || len(r.trustedProxyNets) == 0 {
+		return scheme, host
+	}
+
+	peerIP := parseRemoteAddrIP(req.RemoteAddr)
+	if !r.isTrustedPeer(peerIP) {
+		return scheme, host
+	}
+
+	if values := req.Header.Values("Forwarded"); len(values) > 0 {
+		forwarded, ok := parseForwardedPublicValues(values)
+		if !ok {
+			return scheme, host
+		}
+		if forwarded.proto != "" {
+			scheme = forwarded.proto
+		}
+		if forwarded.host != "" {
+			host = forwarded.host
+		}
+		return scheme, host
+	}
+
+	if forwardedProto, ok := parseForwardedSchemeHeader(req.Header.Get("X-Forwarded-Proto")); ok {
+		if forwardedProto != "" {
+			scheme = forwardedProto
+		}
+	}
+	if forwardedHost, ok := parseForwardedHostHeader(req.Header.Get("X-Forwarded-Host")); ok {
+		if forwardedHost != "" {
+			host = forwardedHost
+		}
+	}
+	return scheme, host
+}
+
 func (r clientIdentityResolver) resolveForwardedChain(peerIP net.IP, chain []net.IP) net.IP {
 	if !r.isTrustedPeer(peerIP) || len(chain) == 0 {
 		return nil
@@ -456,6 +502,24 @@ func parseRemoteAddrIP(remoteAddr string) net.IP {
 		host = strings.TrimSpace(parsedHost)
 	}
 	return parseIPLiteral(host)
+}
+
+func directRequestScheme(req *http.Request) string {
+	if req != nil && req.TLS != nil {
+		return "https"
+	}
+	return "http"
+}
+
+func directRequestHost(req *http.Request) string {
+	if req == nil {
+		return "localhost"
+	}
+	host := strings.TrimSpace(req.Host)
+	if host == "" {
+		return "localhost"
+	}
+	return host
 }
 
 func parseForwardedHeader(values []string) ([]net.IP, bool) {
@@ -499,6 +563,50 @@ func parseForwardedHeader(values []string) ([]net.IP, bool) {
 	return chain, true
 }
 
+type forwardedPublicValues struct {
+	host  string
+	proto string
+}
+
+func parseForwardedPublicValues(values []string) (forwardedPublicValues, bool) {
+	for _, value := range values {
+		if strings.TrimSpace(value) == "" {
+			return forwardedPublicValues{}, false
+		}
+		entries := strings.Split(value, ",")
+		for _, entry := range entries {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				return forwardedPublicValues{}, false
+			}
+			params := strings.Split(entry, ";")
+			out := forwardedPublicValues{}
+			for _, param := range params {
+				key, rawValue, ok := strings.Cut(param, "=")
+				if !ok {
+					continue
+				}
+				switch strings.ToLower(strings.TrimSpace(key)) {
+				case "host":
+					host, ok := parseForwardedHostValue(rawValue)
+					if !ok {
+						return forwardedPublicValues{}, false
+					}
+					out.host = host
+				case "proto":
+					proto, ok := parseForwardedProtoValue(rawValue)
+					if !ok {
+						return forwardedPublicValues{}, false
+					}
+					out.proto = proto
+				}
+			}
+			return out, true
+		}
+	}
+	return forwardedPublicValues{}, false
+}
+
 func parseXForwardedForHeader(value string) ([]net.IP, bool) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -514,6 +622,56 @@ func parseXForwardedForHeader(value string) ([]net.IP, bool) {
 		chain = append(chain, ip)
 	}
 	return chain, len(chain) > 0
+}
+
+func parseForwardedSchemeHeader(value string) (string, bool) {
+	value = firstForwardedHeaderValue(value)
+	if value == "" {
+		return "", true
+	}
+	return parseForwardedProtoValue(value)
+}
+
+func parseForwardedHostHeader(value string) (string, bool) {
+	value = firstForwardedHeaderValue(value)
+	if value == "" {
+		return "", true
+	}
+	return parseForwardedHostValue(value)
+}
+
+func firstForwardedHeaderValue(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if idx := strings.Index(value, ","); idx >= 0 {
+		value = value[:idx]
+	}
+	return strings.TrimSpace(value)
+}
+
+func parseForwardedProtoValue(raw string) (string, bool) {
+	value := strings.ToLower(strings.TrimSpace(strings.Trim(raw, "\"")))
+	switch value {
+	case "":
+		return "", false
+	case "http", "https":
+		return value, true
+	default:
+		return "", false
+	}
+}
+
+func parseForwardedHostValue(raw string) (string, bool) {
+	value := strings.TrimSpace(strings.Trim(raw, "\""))
+	if value == "" {
+		return "", false
+	}
+	if strings.ContainsAny(value, " \t\r\n/\\") {
+		return "", false
+	}
+	return value, true
 }
 
 func parseForwardedForValue(raw string) net.IP {

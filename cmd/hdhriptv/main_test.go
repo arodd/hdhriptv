@@ -674,20 +674,48 @@ func TestShouldWarnFFmpegRWTimeoutAgainstStallDetect(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "copy mode rw timeout equals stall detect",
+			name: "copy mode rw timeout equals soft threshold but fits grace",
 			cfg: config.Config{
-				StreamMode:      "ffmpeg-copy",
-				FFmpegRWTimeout: 4 * time.Second,
-				StallDetect:     4 * time.Second,
+				StreamMode:         "ffmpeg-copy",
+				FFmpegRWTimeout:    4 * time.Second,
+				StallDetect:        4 * time.Second,
+				StallFailoverGrace: 4 * time.Second,
+			},
+			want: false,
+		},
+		{
+			name: "transcode mode rw timeout exceeds hard threshold",
+			cfg: config.Config{
+				StreamMode:         "ffmpeg-transcode",
+				FFmpegRWTimeout:    5 * time.Second,
+				StallDetect:        4 * time.Second,
+				StallFailoverGrace: 1 * time.Second,
 			},
 			want: true,
 		},
 		{
-			name: "transcode mode rw timeout above stall detect",
+			name: "reconnect delay budget exceeds hard threshold",
 			cfg: config.Config{
-				StreamMode:      "ffmpeg-transcode",
-				FFmpegRWTimeout: 5 * time.Second,
-				StallDetect:     4 * time.Second,
+				StreamMode:                "ffmpeg-copy",
+				FFmpegRWTimeout:           3 * time.Second,
+				FFmpegReconnectEnabled:    true,
+				FFmpegReconnectDelayMax:   3 * time.Second,
+				FFmpegReconnectMaxRetries: 1,
+				StallDetect:               4 * time.Second,
+				StallFailoverGrace:        2 * time.Second,
+			},
+			want: true,
+		},
+		{
+			name: "unlimited reconnect budget warns",
+			cfg: config.Config{
+				StreamMode:                "ffmpeg-copy",
+				FFmpegRWTimeout:           3 * time.Second,
+				FFmpegReconnectEnabled:    true,
+				FFmpegReconnectDelayMax:   time.Second,
+				FFmpegReconnectMaxRetries: -1,
+				StallDetect:               4 * time.Second,
+				StallFailoverGrace:        8 * time.Second,
 			},
 			want: true,
 		},
@@ -735,13 +763,14 @@ func TestLogFFmpegRWTimeoutStallDetectWarning(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	logFFmpegRWTimeoutStallDetectWarning(logger, config.Config{
-		StreamMode:      "ffmpeg-copy",
-		FFmpegRWTimeout: 4 * time.Second,
-		StallDetect:     4 * time.Second,
+		StreamMode:         "ffmpeg-copy",
+		FFmpegRWTimeout:    4 * time.Second,
+		StallDetect:        4 * time.Second,
+		StallFailoverGrace: 0,
 	})
 
 	out := logs.String()
-	if !strings.Contains(out, "ffmpeg rw_timeout is greater than or equal to stall-detect") {
+	if !strings.Contains(out, "shared-session hard failover may preempt ffmpeg input timeout/reconnect recovery") {
 		t.Fatalf("warning log missing message: %s", out)
 	}
 	if !strings.Contains(out, "ffmpeg_rw_timeout=4s") {
@@ -750,6 +779,9 @@ func TestLogFFmpegRWTimeoutStallDetectWarning(t *testing.T) {
 	if !strings.Contains(out, "stall_detect=4s") {
 		t.Fatalf("warning log missing stall_detect field: %s", out)
 	}
+	if !strings.Contains(out, "stall_hard_failover_threshold=4s") {
+		t.Fatalf("warning log missing hard threshold field: %s", out)
+	}
 }
 
 func TestLogFFmpegRWTimeoutStallDetectWarningNoopWhenSafe(t *testing.T) {
@@ -757,9 +789,10 @@ func TestLogFFmpegRWTimeoutStallDetectWarningNoopWhenSafe(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	logFFmpegRWTimeoutStallDetectWarning(logger, config.Config{
-		StreamMode:      "ffmpeg-copy",
-		FFmpegRWTimeout: 1500 * time.Millisecond,
-		StallDetect:     4 * time.Second,
+		StreamMode:         "ffmpeg-copy",
+		FFmpegRWTimeout:    1500 * time.Millisecond,
+		StallDetect:        4 * time.Second,
+		StallFailoverGrace: 4 * time.Second,
 	})
 
 	if out := logs.String(); out != "" {
@@ -965,6 +998,13 @@ func startupSyncJellyfinReloadError(detail string) error {
 	return errors.New("reload dvr lineup after playlist sync: reload lineup for provider jellyfin: " + strings.TrimSpace(detail))
 }
 
+func defaultInitialPlaylistSyncTimeoutsForTest() initialPlaylistSyncTimeoutConfig {
+	return initialPlaylistSyncTimeoutConfig{
+		attemptTimeout: defaultInitialPlaylistSyncAttemptTimeout,
+		retryBudget:    defaultInitialPlaylistSyncRetryBudget,
+	}
+}
+
 func TestRunInitialPlaylistSyncAfterListenerStartWaitsForReadiness(t *testing.T) {
 	t.Parallel()
 
@@ -980,6 +1020,7 @@ func TestRunInitialPlaylistSyncAfterListenerStartWaitsForReadiness(t *testing.T)
 			runCalls++
 			return nil
 		},
+		defaultInitialPlaylistSyncTimeoutsForTest(),
 	)
 	if err == nil {
 		t.Fatal("runInitialPlaylistSyncAfterListenerStart() error = nil, want non-nil readiness failure")
@@ -1004,6 +1045,7 @@ func TestRunInitialPlaylistSyncAfterListenerStartReadinessFailureLogsDuration(t 
 			runCalls++
 			return nil
 		},
+		defaultInitialPlaylistSyncTimeoutsForTest(),
 	)
 	if err == nil {
 		t.Fatal("runInitialPlaylistSyncAfterListenerStart() error = nil, want readiness error")
@@ -1044,6 +1086,7 @@ func TestRunInitialPlaylistSyncAfterListenerStartRetriesTransientJellyfinFailure
 			}
 			return nil
 		},
+		defaultInitialPlaylistSyncTimeoutsForTest(),
 	)
 	if err != nil {
 		t.Fatalf("runInitialPlaylistSyncAfterListenerStart() error = %v, want nil after transient retry", err)
@@ -1067,6 +1110,7 @@ func TestRunInitialPlaylistSyncAfterListenerStartCompletedLogIncludesAttemptAndD
 		func(context.Context) error {
 			return nil
 		},
+		defaultInitialPlaylistSyncTimeoutsForTest(),
 	)
 	if err != nil {
 		t.Fatalf("runInitialPlaylistSyncAfterListenerStart() error = %v, want nil", err)
@@ -1084,10 +1128,72 @@ func TestRunInitialPlaylistSyncAfterListenerStartCompletedLogIncludesAttemptAndD
 	}
 }
 
+func TestInitialPlaylistSyncTimeoutCoversObservedProductionRefresh(t *testing.T) {
+	t.Parallel()
+
+	const observedProductionRefresh = 3 * time.Minute
+	if defaultInitialPlaylistSyncAttemptTimeout < observedProductionRefresh {
+		t.Fatalf("defaultInitialPlaylistSyncAttemptTimeout = %s, want at least %s", defaultInitialPlaylistSyncAttemptTimeout, observedProductionRefresh)
+	}
+	if defaultInitialPlaylistSyncRetryBudget <= defaultInitialPlaylistSyncAttemptTimeout {
+		t.Fatalf("defaultInitialPlaylistSyncRetryBudget = %s, want greater than attempt timeout %s", defaultInitialPlaylistSyncRetryBudget, defaultInitialPlaylistSyncAttemptTimeout)
+	}
+}
+
+func TestRunInitialPlaylistSyncAfterListenerStartUsesConfiguredTimeouts(t *testing.T) {
+	t.Parallel()
+
+	httpAddr := startTestHealthzServer(t)
+	startedAt := time.Now()
+	err := runInitialPlaylistSyncAfterListenerStart(
+		context.Background(),
+		nil,
+		httpAddr,
+		func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		initialPlaylistSyncTimeoutConfig{
+			attemptTimeout: 40 * time.Millisecond,
+			retryBudget:    120 * time.Millisecond,
+		},
+	)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("runInitialPlaylistSyncAfterListenerStart() error = %v, want deadline exceeded", err)
+	}
+	if elapsed := time.Since(startedAt); elapsed >= 500*time.Millisecond {
+		t.Fatalf("configured initial sync attempt took %s, want under 500ms", elapsed)
+	}
+}
+
+func TestRunInitialPlaylistSyncAfterListenerStartRejectsInvalidTimeoutBudget(t *testing.T) {
+	t.Parallel()
+
+	err := runInitialPlaylistSyncAfterListenerStart(
+		context.Background(),
+		nil,
+		"127.0.0.1:5004",
+		func(context.Context) error { return nil },
+		initialPlaylistSyncTimeoutConfig{
+			attemptTimeout: time.Second,
+			retryBudget:    time.Second,
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "retry budget must be greater") {
+		t.Fatalf("runInitialPlaylistSyncAfterListenerStart() error = %v, want invalid budget", err)
+	}
+}
+
 func TestRunInitialPlaylistSyncAfterListenerStartRejectsNilRunner(t *testing.T) {
 	t.Parallel()
 
-	err := runInitialPlaylistSyncAfterListenerStart(context.Background(), nil, "127.0.0.1:5004", nil)
+	err := runInitialPlaylistSyncAfterListenerStart(
+		context.Background(),
+		nil,
+		"127.0.0.1:5004",
+		nil,
+		defaultInitialPlaylistSyncTimeoutsForTest(),
+	)
 	if err == nil {
 		t.Fatal("runInitialPlaylistSyncAfterListenerStart() error = nil, want non-nil")
 	}
@@ -1116,6 +1222,7 @@ func TestRunInitialPlaylistSyncAfterListenerStartStopsOnNonTransientError(t *tes
 			attempts++
 			return nonTransientErr
 		},
+		defaultInitialPlaylistSyncTimeoutsForTest(),
 	)
 	if !errors.Is(err, nonTransientErr) {
 		t.Fatalf("runInitialPlaylistSyncAfterListenerStart() error = %v, want %v", err, nonTransientErr)
@@ -1152,6 +1259,7 @@ func TestRunInitialPlaylistSyncAfterListenerStartReturnsLastErrorAfterRetryExhau
 			}
 			return retryErrs[idx]
 		},
+		defaultInitialPlaylistSyncTimeoutsForTest(),
 	)
 	wantErr := retryErrs[len(retryErrs)-1]
 	if !errors.Is(err, wantErr) {
@@ -1186,6 +1294,7 @@ func TestRunInitialPlaylistSyncAfterListenerStartStopsBackoffWhenBudgetCanceled(
 			attempts++
 			return transientErr
 		},
+		defaultInitialPlaylistSyncTimeoutsForTest(),
 	)
 	elapsed := time.Since(started)
 
@@ -1650,6 +1759,77 @@ func TestReadinessProbeURL(t *testing.T) {
 	}
 }
 
+func TestValidateOpenAdminExposure(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		cfg      config.Config
+		wantWarn bool
+		wantErr  bool
+	}{
+		{
+			name: "loopback open admin allowed implicitly",
+			cfg: config.Config{
+				HTTPAddr:       "127.0.0.1:5004",
+				AdminBasicAuth: "user:pass",
+			},
+			wantWarn: false,
+		},
+		{
+			name: "non-loopback without auth fails",
+			cfg: config.Config{
+				HTTPAddr: ":5004",
+			},
+			wantErr: true,
+		},
+		{
+			name: "non-loopback with auth passes",
+			cfg: config.Config{
+				HTTPAddr:       ":5004",
+				AdminBasicAuth: "user:pass",
+			},
+			wantWarn: false,
+		},
+		{
+			name: "non-loopback allow-open-admin warns",
+			cfg: config.Config{
+				HTTPAddr:       ":5004",
+				AllowOpenAdmin: true,
+			},
+			wantWarn: true,
+		},
+		{
+			name: "loopback only without auth passes",
+			cfg: config.Config{
+				HTTPAddr: "127.0.0.1:5004",
+			},
+			wantWarn: false,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			warn, err := validateOpenAdminExposure(tc.cfg)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("validateOpenAdminExposure() error = nil, want non-nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateOpenAdminExposure() error = %v", err)
+			}
+			if warn != tc.wantWarn {
+				t.Fatalf("validateOpenAdminExposure() warn = %v, want %v", warn, tc.wantWarn)
+			}
+		})
+	}
+}
+
 func TestIsTransientStartupJellyfinLineupReloadError(t *testing.T) {
 	t.Parallel()
 
@@ -1904,6 +2084,34 @@ func TestMigrateTraditionalGuideStartPropagatesErrors(t *testing.T) {
 	}
 	if _, _, err := migrateTraditionalGuideStart(context.Background(), migrator, 100); err == nil {
 		t.Fatal("migrateTraditionalGuideStart(invalid channel id) = nil, want error")
+	}
+}
+
+func TestMigrateTraditionalGuideStartRejectsDynamicRangeOverlap(t *testing.T) {
+	t.Parallel()
+
+	migrator := &fakeTraditionalGuideStartMigrator{
+		channels: []channels.Channel{
+			{ChannelID: 1, GuideNumber: "9999", OrderIndex: 0},
+			{ChannelID: 2, GuideNumber: "10000", OrderIndex: 1},
+		},
+	}
+
+	migrated, channelCount, err := migrateTraditionalGuideStart(context.Background(), migrator, channels.DynamicGuideStart-1)
+	if err == nil {
+		t.Fatal("migrateTraditionalGuideStart(overlap) = nil, want error")
+	}
+	if !strings.Contains(err.Error(), "overlaps dynamic guide range") {
+		t.Fatalf("migrateTraditionalGuideStart(overlap) error = %q, want overlap context", err.Error())
+	}
+	if migrated {
+		t.Fatal("migrateTraditionalGuideStart(overlap) migrated = true, want false")
+	}
+	if channelCount != 2 {
+		t.Fatalf("migrateTraditionalGuideStart(overlap) channelCount = %d, want 2", channelCount)
+	}
+	if migrator.reorderCalls != 0 {
+		t.Fatalf("reorderCalls = %d, want 0", migrator.reorderCalls)
 	}
 }
 

@@ -44,7 +44,13 @@ type Run struct {
 type Store interface {
 	CreateRun(ctx context.Context, jobName, triggeredBy string, startedAt int64) (int64, error)
 	UpdateRunProgress(ctx context.Context, runID int64, progressCur, progressMax int, summary string) error
-	FinishRun(ctx context.Context, runID int64, status, errText, summary string, finishedAt int64) error
+	FinishRun(ctx context.Context, runID int64, status, errText, summary string, progressCur, progressMax int, finishedAt int64) error
 	GetRun(ctx context.Context, runID int64) (Run, error)
 	ListRuns(ctx context.Context, jobName string, limit, offset int) ([]Run, error)
+}
+
+// ScheduledSuccessStore persists durable scheduler freshness state.
+type ScheduledSuccessStore interface {
+	RecordScheduledSuccess(ctx context.Context, jobName string, finishedAt int64) error
+	LatestScheduledSuccess(ctx context.Context, jobName string) (int64, error)
 }

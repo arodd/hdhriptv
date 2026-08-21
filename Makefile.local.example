@@ -1,0 +1,7 @@
+# Copy this file to Makefile.local (which is ignored) to enable the internal
+# release shortcut without publishing private registry coordinates.
+INTERNAL_REGISTRY_IMAGE ?= registry.example.com:8443/hdhriptv
+
+# INTERNAL_IMAGE_TAG defaults to git-<12-character commit>. Override only when
+# an explicit immutable release tag is preferred.
+# INTERNAL_IMAGE_TAG ?= v1.2.3

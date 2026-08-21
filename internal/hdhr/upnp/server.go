@@ -13,6 +13,7 @@ import (
 
 	"github.com/arodd/hdhriptv/internal/hdhr"
 	"github.com/arodd/hdhriptv/internal/logging"
+	"github.com/arodd/hdhriptv/internal/netutil"
 )
 
 var (
@@ -64,16 +65,9 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	udn := hdhr.DeviceUDN(deviceID)
 
-	port, err := parsePortFromAddr(cfg.HTTPAddr)
+	advertisedHTTPAddr, err := netutil.PreferredAdvertisedListenAddress(cfg.HTTPAddr, cfg.LegacyHTTPAddr)
 	if err != nil {
-		return nil, fmt.Errorf("parse http-addr: %w", err)
-	}
-	if strings.TrimSpace(cfg.LegacyHTTPAddr) != "" {
-		legacyPort, err := parsePortFromAddr(cfg.LegacyHTTPAddr)
-		if err != nil {
-			return nil, fmt.Errorf("parse http-addr-legacy: %w", err)
-		}
-		port = legacyPort
+		return nil, fmt.Errorf("parse advertised http listen address: %w", err)
 	}
 
 	udpAddr, err := net.ResolveUDPAddr("udp4", listenAddr)
@@ -100,6 +94,10 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	boundHost, boundLoopback := localHostFromAddr(conn.LocalAddr())
+	if explicitHost := advertisedHTTPAddr.ExplicitAdvertisedHost(); explicitHost != "" {
+		boundHost = explicitHost
+		boundLoopback = advertisedHTTPAddr.HostLoopback
+	}
 	return &Server{
 		conn:              conn,
 		logger:            logger,
@@ -107,7 +105,7 @@ func NewServer(cfg Config) (*Server, error) {
 		udn:               udn,
 		maxAge:            maxAge,
 		notifyInterval:    notifyInterval,
-		advertisedPort:    port,
+		advertisedPort:    advertisedHTTPAddr.Port,
 		localAddrResolver: dialLocalAddrForRemote,
 		interfaceAddrs:    net.InterfaceAddrs,
 		boundHost:         boundHost,

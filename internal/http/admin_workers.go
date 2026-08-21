@@ -15,9 +15,10 @@ import (
 )
 
 type dynamicChannelSyncRequest struct {
-	channel   channels.Channel
-	shouldRun bool
-	version   uint64
+	channel     channels.Channel
+	shouldRun   bool
+	removeState bool
+	version     uint64
 }
 
 type dynamicChannelSyncState struct {
@@ -26,6 +27,7 @@ type dynamicChannelSyncState struct {
 	hasPending    bool
 	latestVersion uint64
 	runCancel     context.CancelFunc
+	status        asyncWorkerStatus
 }
 
 type dynamicBlockSyncState struct {
@@ -33,6 +35,7 @@ type dynamicBlockSyncState struct {
 	hasPending    bool
 	latestVersion uint64
 	runCancel     context.CancelFunc
+	status        asyncWorkerStatus
 }
 
 type dvrLineupReloadState struct {
@@ -45,6 +48,7 @@ type dvrLineupReloadState struct {
 	lastQueuedAt   time.Time
 	coalescedCount int
 	reasonCounts   map[string]int
+	status         asyncWorkerStatus
 }
 
 type dvrLineupReloadBatch struct {
@@ -131,14 +135,16 @@ func (h *AdminHandler) enqueueDynamicChannelSync(channel channels.Channel, shoul
 	}
 	state.latestVersion++
 	request := dynamicChannelSyncRequest{
-		channel:   channel,
-		shouldRun: shouldRun,
-		version:   state.latestVersion,
+		channel:     channel,
+		shouldRun:   shouldRun,
+		removeState: false,
+		version:     state.latestVersion,
 	}
 
 	if state.running {
 		state.pending = request
 		state.hasPending = true
+		state.status.markQueued(time.Now())
 		canceledRunning := false
 		// Superseded enabled updates should preempt stale in-flight lookup work.
 		if state.runCancel != nil {
@@ -149,11 +155,14 @@ func (h *AdminHandler) enqueueDynamicChannelSync(channel channels.Channel, shoul
 	}
 
 	if !shouldRun {
-		delete(h.dynamicSyncStates, channel.ChannelID)
+		state.pending = dynamicChannelSyncRequest{}
+		state.hasPending = false
+		state.status.queued = false
 		return false, false
 	}
 
 	state.running = true
+	state.status.markQueued(time.Now())
 	h.workerWg.Add(1)
 	go func() {
 		defer h.workerWg.Done()
@@ -181,6 +190,7 @@ func (h *AdminHandler) runDynamicChannelSyncOnce(request dynamicChannelSyncReque
 	}
 
 	channel := request.channel
+	h.markDynamicChannelSyncRunning(channel.ChannelID)
 	sourceIDs := channels.NormalizeSourceIDs(channel.DynamicRule.SourceIDs)
 	logger := h.loggerOrDefault()
 	startedAt := time.Now()
@@ -212,6 +222,8 @@ func (h *AdminHandler) runDynamicChannelSyncOnce(request dynamicChannelSyncReque
 
 	stale, latestVersion := h.isDynamicChannelSyncRunStale(channel.ChannelID, request.version)
 	if stale {
+		cancelReason, _ := h.dynamicChannelSyncCancelReason(channel.ChannelID, request.version)
+		h.markDynamicChannelSyncCanceled(channel.ChannelID, cancelReason == "superseded")
 		logger.Info(
 			"admin dynamic channel immediate sync skipped stale run",
 			"channel_id", channel.ChannelID,
@@ -239,6 +251,7 @@ func (h *AdminHandler) runDynamicChannelSyncOnce(request dynamicChannelSyncReque
 		sourceScopedCatalog, ok := h.catalog.(sourceScopedCatalogStore)
 		if !ok {
 			dynamicChannelImmediateSyncFailuresMetric.WithLabelValues("list_active_item_keys", "source_scoped_catalog_unsupported").Inc()
+			h.markDynamicChannelSyncError(channel.ChannelID, errors.New("catalog store does not support source-scoped filtering"))
 			logger.Warn(
 				"admin dynamic channel immediate sync failed",
 				"stage", "list_active_item_keys",
@@ -273,6 +286,7 @@ func (h *AdminHandler) runDynamicChannelSyncOnce(request dynamicChannelSyncReque
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			cancelReason, latestVersion := h.dynamicChannelSyncCancelReason(channel.ChannelID, request.version)
+			h.markDynamicChannelSyncCanceled(channel.ChannelID, cancelReason == "superseded")
 			logger.Info(
 				"admin dynamic channel immediate sync canceled",
 				"channel_id", channel.ChannelID,
@@ -290,6 +304,7 @@ func (h *AdminHandler) runDynamicChannelSyncOnce(request dynamicChannelSyncReque
 			return
 		}
 		dynamicChannelImmediateSyncFailuresMetric.WithLabelValues("list_active_item_keys", "catalog_lookup_failed").Inc()
+		h.markDynamicChannelSyncError(channel.ChannelID, err)
 		logger.Warn(
 			"admin dynamic channel immediate sync failed",
 			"stage", "list_active_item_keys",
@@ -309,6 +324,8 @@ func (h *AdminHandler) runDynamicChannelSyncOnce(request dynamicChannelSyncReque
 
 	stale, latestVersion = h.isDynamicChannelSyncRunStale(channel.ChannelID, request.version)
 	if stale {
+		cancelReason, _ := h.dynamicChannelSyncCancelReason(channel.ChannelID, request.version)
+		h.markDynamicChannelSyncCanceled(channel.ChannelID, cancelReason == "superseded")
 		logger.Info(
 			"admin dynamic channel immediate sync skipped stale run",
 			"channel_id", channel.ChannelID,
@@ -329,6 +346,12 @@ func (h *AdminHandler) runDynamicChannelSyncOnce(request dynamicChannelSyncReque
 	result, err := h.channels.SyncDynamicSources(ctx, channel.ChannelID, itemKeys)
 	if err != nil {
 		dynamicChannelImmediateSyncFailuresMetric.WithLabelValues("sync_dynamic_sources", "sync_failed").Inc()
+		if errors.Is(err, context.Canceled) {
+			cancelReason, _ := h.dynamicChannelSyncCancelReason(channel.ChannelID, request.version)
+			h.markDynamicChannelSyncCanceled(channel.ChannelID, cancelReason == "superseded")
+		} else {
+			h.markDynamicChannelSyncError(channel.ChannelID, err)
+		}
 		logger.Warn(
 			"admin dynamic channel immediate sync failed",
 			"stage", "sync_dynamic_sources",
@@ -346,6 +369,7 @@ func (h *AdminHandler) runDynamicChannelSyncOnce(request dynamicChannelSyncReque
 		return
 	}
 
+	h.markDynamicChannelSyncSuccess(channel.ChannelID)
 	logger.Info(
 		"admin dynamic channel immediate sync completed",
 		"channel_id", channel.ChannelID,
@@ -378,13 +402,17 @@ func (h *AdminHandler) consumePendingDynamicChannelSync(channelID int64) (dynami
 		state.pending = dynamicChannelSyncRequest{}
 		state.hasPending = false
 		if !next.shouldRun {
-			delete(h.dynamicSyncStates, channelID)
+			state.running = false
+			state.status.queued = false
+			if next.removeState {
+				delete(h.dynamicSyncStates, channelID)
+			}
 			return dynamicChannelSyncRequest{}, false
 		}
 		return next, true
 	}
 
-	delete(h.dynamicSyncStates, channelID)
+	state.running = false
 	return dynamicChannelSyncRequest{}, false
 }
 
@@ -453,9 +481,10 @@ func (h *AdminHandler) cancelDynamicChannelSyncForDelete(channelID int64) (bool,
 
 	state.latestVersion++
 	state.pending = dynamicChannelSyncRequest{
-		channel:   channels.Channel{ChannelID: channelID},
-		shouldRun: false,
-		version:   state.latestVersion,
+		channel:     channels.Channel{ChannelID: channelID},
+		shouldRun:   false,
+		removeState: true,
+		version:     state.latestVersion,
 	}
 	state.hasPending = true
 
@@ -503,6 +532,7 @@ func (h *AdminHandler) enqueueDynamicBlockSync() (bool, bool) {
 	currentVersion := h.dynamicBlockSyncState.latestVersion
 	if h.dynamicBlockSyncState.running {
 		h.dynamicBlockSyncState.hasPending = true
+		h.dynamicBlockSyncState.status.markQueued(time.Now())
 		canceledRunning := false
 		if h.dynamicBlockSyncState.runCancel != nil {
 			h.dynamicBlockSyncState.runCancel()
@@ -512,6 +542,7 @@ func (h *AdminHandler) enqueueDynamicBlockSync() (bool, bool) {
 	}
 
 	h.dynamicBlockSyncState.running = true
+	h.dynamicBlockSyncState.status.markQueued(time.Now())
 	h.workerWg.Add(1)
 	go func() {
 		defer h.workerWg.Done()
@@ -533,6 +564,7 @@ func (h *AdminHandler) runDynamicBlockSyncLoop(version uint64) {
 }
 
 func (h *AdminHandler) runDynamicBlockSyncOnce(version uint64) {
+	h.markDynamicBlockSyncRunning()
 	logger := h.loggerOrDefault()
 	timeout := h.dynamicBlockSyncTimeout
 	if timeout <= 0 {
@@ -561,6 +593,7 @@ func (h *AdminHandler) runDynamicBlockSyncOnce(version uint64) {
 	result, err := h.channels.SyncDynamicChannelBlocks(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			h.markDynamicBlockSyncCanceled(h.dynamicBlockSyncHasPending())
 			logger.Info(
 				"admin dynamic block immediate sync canceled",
 				"sync_version", version,
@@ -569,6 +602,7 @@ func (h *AdminHandler) runDynamicBlockSyncOnce(version uint64) {
 			)
 			return
 		}
+		h.markDynamicBlockSyncError(err)
 		logger.Warn(
 			"admin dynamic block immediate sync failed",
 			"sync_version", version,
@@ -578,6 +612,7 @@ func (h *AdminHandler) runDynamicBlockSyncOnce(version uint64) {
 		return
 	}
 
+	h.markDynamicBlockSyncSuccess()
 	logger.Info(
 		"admin dynamic block immediate sync completed",
 		"sync_version", version,
@@ -608,6 +643,7 @@ func (h *AdminHandler) enqueueDVRLineupReload(reason string, attrs ...any) {
 		return
 	}
 
+	h.markDVRLineupReloadQueued()
 	now := time.Now()
 	normalizedReason := normalizeDVRLineupReloadReason(reason)
 
@@ -785,6 +821,7 @@ func (h *AdminHandler) runDVRLineupReloadOnce(batch dvrLineupReloadBatch) {
 		return
 	}
 
+	h.markDVRLineupReloadRunning()
 	timeout := h.dvrLineupReloadTimeoutDuration()
 
 	logger := h.loggerOrDefault()
@@ -807,13 +844,16 @@ func (h *AdminHandler) runDVRLineupReloadOnce(batch dvrLineupReloadBatch) {
 	if err := h.dvr.ReloadLineup(ctx); err != nil {
 		errorFields := append(append([]any{}, logFields...), "duration_ms", time.Since(startedAt).Milliseconds(), "error", err)
 		if errors.Is(err, context.Canceled) {
+			h.markDVRLineupReloadCanceled(h.dvrLineupReloadHasPending())
 			logger.Info("admin dvr lineup reload canceled", errorFields...)
 			return
 		}
+		h.markDVRLineupReloadError(err)
 		logger.Warn("admin dvr lineup reload failed", errorFields...)
 		return
 	}
 
+	h.markDVRLineupReloadSuccess()
 	completedFields := append(append([]any{}, logFields...), "duration_ms", time.Since(startedAt).Milliseconds())
 	logger.Info("admin dvr lineup reload completed", completedFields...)
 }
@@ -851,6 +891,7 @@ func (h *AdminHandler) finalizeDVRLineupReloadRun() {
 		state.pending = false
 		coalescedCount = state.coalescedCount
 		prevDueAt, dueAt = h.rescheduleDVRLineupReloadLocked(now)
+		state.status.markQueued(now)
 		scheduled = true
 	} else {
 		state.pending = false

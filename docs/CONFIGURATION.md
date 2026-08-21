@@ -8,17 +8,19 @@ as env-only or internal-only. Flag values override environment variables.
 | Flag | Environment Variable | Default | Required | Notes |
 | --- | --- | --- | --- | --- |
 | `--playlist-url` | `PLAYLIST_URL` | empty | No | If empty, no automatic refresh runs. Existing DB data may still be served. |
+| `--playlist-max-response-bytes` | `PLAYLIST_MAX_RESPONSE_BYTES` | `67108864` | No | Maximum bytes accepted from one remote playlist response. Must be between 1 and `9223372036854775806` so the oversize sentinel cannot overflow. The parsed item graph can use more memory than this wire-byte cap. |
 | `--db-path` | `DB_PATH` | `./hdhr-iptv.db` | No | SQLite file location. |
 | `--log-dir` | `LOG_DIR` | current working directory | No | Directory for startup timestamped log files (`hdhriptv-YYYYMMDD-HHMMSS.log`). |
-| `--http-addr` | `HTTP_ADDR` | `:5004` | No | Primary HTTP listener. |
-| `--http-addr-legacy` | `HTTP_ADDR_LEGACY` | empty | No | Optional second HTTP listener, often `:80`. |
+| `--http-addr` | `HTTP_ADDR` | `:5004` | No | Primary HTTP listener. Wildcard binds advertise a route-selected host; explicit host binds are preserved in discovery/SSDP advertisements. |
+| `--http-addr-legacy` | `HTTP_ADDR_LEGACY` | empty | No | Optional second HTTP listener, often `:80`. When set, discovery advertises this port (and its explicit host when non-wildcard) for legacy-client compatibility. |
 | `--tuner-count` | `TUNER_COUNT` | `2` | No | Primary source tuner count. When additional playlist sources are configured, the effective internal tuner count is the sum of all enabled source tuner counts. Must be `>= 1`. |
 | `--playlist-source` | `PLAYLIST_SOURCES` | empty | No | Additional playlist sources (repeatable flag, semicolon-separated env). Spec format: `url=<playlist_url>,tuners=<count>[,name=<label>][,enabled=<bool>]`. See **Multi-Source Playlist Configuration** below. |
-| `--traditional-guide-start` | `TRADITIONAL_GUIDE_START` | `100` | No | First guide number assigned to traditional channels. Must be `>= 1` and `< 10000`. Existing traditional channels are migrated to this base during startup when drift is detected. |
+| `--traditional-guide-start` | `TRADITIONAL_GUIDE_START` | `100` | No | First guide number assigned to traditional channels. Must be `>= 1` and `< 10000`, and startup rejects values whose effective traditional guide range would overlap the reserved dynamic guide range (`10000+`). Existing traditional channels are migrated to this base during startup when drift is detected. |
 | `--friendly-name` | `FRIENDLY_NAME` | `HDHR IPTV` | No | Displayed in discover payloads and DVR UIs. Persisted in DB and reused across restarts unless explicitly set at startup. |
 | `--device-id` | `DEVICE_ID` | random 8 hex chars | No | Auto-generated once and persisted in DB when unset; reused across restarts while DB persists. |
 | `--device-auth` | `DEVICE_AUTH` | random token | No | Auto-generated once and persisted in DB when unset; reused across restarts while DB persists. |
-| `--admin-auth` | `ADMIN_AUTH` | empty | No | Format must be `user:pass`. If empty, no auth on `/ui/*` and `/api/*`. |
+| `--admin-auth` | `ADMIN_AUTH` | empty | No | Format must be `user:pass`. Required by default when any HTTP listener is non-loopback. |
+| `--allow-open-admin` | `ALLOW_OPEN_ADMIN` | `false` | No | Temporary insecure compatibility escape hatch that permits empty `ADMIN_AUTH` on non-loopback listeners and emits a prominent startup warning. Loopback-only listeners do not require this flag. |
 | `--log-level` | `LOG_LEVEL` | `info` | No | `trace`, `debug`, `info`, `warn`, `error`. |
 
 ## Multi-Source Playlist Configuration
@@ -86,6 +88,8 @@ PLAYLIST_SOURCES="url=https://a.example/a.m3u,tuners=2,name=Source A;url=https:/
 | --- | --- | --- | --- | --- |
 | `--refresh-schedule` | `REFRESH_SCHEDULE` | empty | No | Cron expression for playlist sync (`5-field` or optional-seconds `6-field`). When set, it updates persisted `jobs.playlist_sync.cron` and enables playlist sync scheduling. |
 | `--playlist-sync-source-concurrency` | `PLAYLIST_SYNC_SOURCE_CONCURRENCY` | `1` | No | Bounded worker count for source refreshes during all-source playlist sync runs. `1` keeps sequential behavior. Higher values enable opt-in concurrent source refresh (max `16`) to reduce wall-clock sync duration under many sources. |
+| `--initial-playlist-sync-attempt-timeout` | `INITIAL_PLAYLIST_SYNC_ATTEMPT_TIMEOUT` | `5m` | No | Per-attempt timeout for startup's initial playlist sync. The default stays above the observed three-minute production refresh floor. Must be positive. |
+| `--initial-playlist-sync-retry-budget` | `INITIAL_PLAYLIST_SYNC_RETRY_BUDGET` | `6m` | No | Total startup initial-sync retry budget. Must be greater than the per-attempt timeout. |
 | `--refresh-interval` | `REFRESH_INTERVAL` | empty | No | Deprecated compatibility flag/env. Duration is converted to `--refresh-schedule` when representable (for example `30m` -> `*/30 * * * *`). |
 
 ## Stream Mode
@@ -101,7 +105,7 @@ PLAYLIST_SOURCES="url=https://a.example/a.m3u,tuners=2,name=Source A;url=https:/
 | Flag | Environment Variable | Default | Required | Notes |
 | --- | --- | --- | --- | --- |
 | `--startup-timeout` | `STARTUP_TIMEOUT` | `12s` | No | Per-source startup timeout during tune failover. |
-| `--startup-random-access-recovery-only` | `STARTUP_RANDOM_ACCESS_RECOVERY_ONLY` | `true` | No | When `true`, startup random-access enforcement is applied only during recovery cycles; initial startup no longer waits for a random-access cutover marker under `slate_av` + ffmpeg modes. |
+| `--startup-random-access-recovery-only` | `STARTUP_RANDOM_ACCESS_RECOVERY_ONLY` | `false` | No | Initial and recovery startup both require a decodable random-access cutover under `slate_av` + ffmpeg modes. Set `true` only as a compatibility rollback to relax initial startup while keeping recovery strict. |
 | `--min-probe-bytes` | `MIN_PROBE_BYTES` | `940` | No | Startup bytes required before stream commit (`>= 1`). |
 | `--max-failovers` | `MAX_FAILOVERS` | `3` | No | Number of fallback attempts after primary source (`0` means try all enabled sources). |
 | `--failover-total-timeout` | `FAILOVER_TOTAL_TIMEOUT` | `32s` | No | Total tune-time budget across startup failover attempts. |
@@ -115,7 +119,7 @@ PLAYLIST_SOURCES="url=https://a.example/a.m3u,tuners=2,name=Source A;url=https:/
 | `--ffmpeg-reconnect-delay-max` | `FFMPEG_RECONNECT_DELAY_MAX` | `3s` | No | Max ffmpeg reconnect delay (`-reconnect_delay_max`, rounded up to seconds). |
 | `--ffmpeg-reconnect-max-retries` | `FFMPEG_RECONNECT_MAX_RETRIES` | `1` | No | Maximum ffmpeg reconnect attempts (`-reconnect_max_retries`). |
 | `--ffmpeg-reconnect-http-errors` | `FFMPEG_RECONNECT_HTTP_ERRORS` | empty | No | Value used for `-reconnect_on_http_error` in ffmpeg stream modes. Empty disables this specific ffmpeg input option. |
-| `--ffmpeg-rw-timeout` | `FFMPEG_RW_TIMEOUT` | `3s` | No | FFmpeg input I/O timeout (`-rw_timeout`) for ffmpeg stream modes. Values are parsed as Go durations and converted to ffmpeg microseconds. Set `0` to disable this option. Prefer values below `--stall-detect` so shared-session stall recovery can trigger before ffmpeg input timeout recovery. |
+| `--ffmpeg-rw-timeout` | `FFMPEG_RW_TIMEOUT` | `3s` | No | FFmpeg input I/O timeout (`-rw_timeout`) for ffmpeg stream modes. Values are parsed as Go durations and converted to ffmpeg microseconds. Set `0` to disable this option. The app compares this value plus the generated reconnect-delay budget and a safety margin against `STALL_DETECT + STALL_FAILOVER_GRACE`. |
 | `--ffmpeg-startup-probesize-bytes` | `FFMPEG_STARTUP_PROBESIZE_BYTES` | `1000000` | No | FFmpeg input `-probesize` used during startup stream detection in ffmpeg modes. Values below `128000` are normalized up to this floor to avoid startup stream-detection regressions. |
 | `--ffmpeg-startup-analyzeduration` | `FFMPEG_STARTUP_ANALYZEDURATION` | `1.5s` | No | FFmpeg input `-analyzeduration` used during startup stream detection in ffmpeg modes. Values below `1s` are normalized up to this floor to avoid startup stream-detection regressions. |
 | `--ffmpeg-input-buffer-size` | `FFMPEG_INPUT_BUFFER_SIZE` | `0` | No | FFmpeg input buffer size in bytes (`-buffer_size`) for ffmpeg stream modes. `0` disables this option. Primarily useful for `rist://`, `rtp://`, `rtsp://`, and `udp://` inputs (less common in many M3U playlists). Most playlist sources are `http://`/`https://` MPEG-TS or HLS (`.m3u8`), which often reject this option. In mixed-protocol playlists, unsupported sources may fail the first startup attempt before runtime retries once without `-buffer_size`, which adds startup delay on those attempts. |
@@ -137,11 +141,22 @@ PLAYLIST_SOURCES="url=https://a.example/a.m3u,tuners=2,name=Source A;url=https:/
 
 | Flag | Environment Variable | Default | Required | Notes |
 | --- | --- | --- | --- | --- |
-| `--stall-detect` | `STALL_DETECT` | `4s` | No | Shared-session no-publish threshold before recovery starts. |
-| `--stall-hard-deadline` | `STALL_HARD_DEADLINE` | `32s` | No | Recovery deadline after stall detection before session closes. |
+| `--stall-detect` | `STALL_DETECT` | `4s` | No | Shared-session no-publish threshold before a soft gap starts. Filler begins here, but the current producer remains alive. |
+| `--stall-failover-grace` | `STALL_FAILOVER_GRACE` | `4s` | No | Additional time allowed for the current producer/FFmpeg reconnect to resume before hard recovery. `0` restores the legacy single-threshold cancellation behavior. The default hard-failover threshold is therefore 8s. |
+| `--stall-hard-deadline` | `STALL_HARD_DEADLINE` | `32s` | No | Source-replacement deadline after hard recovery begins. This is separate from the soft threshold plus grace that decides when the current producer is abandoned. |
+| `--stall-timing-strict` | `STALL_TIMING_STRICT` | `false` | No | Reject, instead of only warning about, a hard-failover threshold that is shorter than the bounded FFmpeg `rw_timeout` plus generated reconnect-delay budget and 500ms safety margin. Unlimited reconnect retries are invalid in strict mode. |
 | `--stall-policy` | `STALL_POLICY` | `failover_source` | No | `failover_source`, `restart_same`, `close_session`. In `failover_source`, recovery automatically falls back to restart-like same-source retries when no startup-eligible alternates remain (alternate source ID with non-empty URL and no active cooldown). |
 | `--stall-max-failovers-per-stall` | `STALL_MAX_FAILOVERS_PER_STALL` | `3` | No | Maximum startup failovers attempted per detected stall. |
-| `--cycle-failure-min-health` | `CYCLE_FAILURE_MIN_HEALTH` | `20s` | No | Minimum healthy uptime for recovery-selected sources before cycle-close failures are persisted to source health (`0` disables this guard). |
+| `--cycle-failure-min-health` | `CYCLE_FAILURE_MIN_HEALTH` | `20s` | No | Continuous healthy-publication probation required before either an initial or recovery selection records source success and clears prior failure state. A soft gap resets the continuous-health clock; an early stall/EOF/error persists `startup_passed_unstable_*`. For a positive idle timeout, clean subscriber-free completion uses `max(min(CYCLE_FAILURE_MIN_HEALTH, SESSION_IDLE_TIMEOUT), ceil(CYCLE_FAILURE_MIN_HEALTH/2))` (10s with defaults); a disabled idle timeout uses the full health window. `0` restores immediate success recording. |
+
+The two stall timers have separate jobs. `STALL_DETECT` protects subscribers by
+starting filler; `STALL_DETECT + STALL_FAILOVER_GRACE` decides when the current
+source is abandoned. EOF, producer errors, and manual recovery bypass the grace.
+With reconnect enabled, startup logs a warning when the hard-failover threshold
+cannot cover `FFMPEG_RW_TIMEOUT + reconnect_delay_max × reconnect_max_retries +
+500ms`. Reconnect delay is rounded up to the whole-second value actually passed
+to FFmpeg. Use `STALL_TIMING_STRICT=true` to make a bounded unsafe combination a
+configuration error.
 
 ## Recovery Filler
 
@@ -149,6 +164,10 @@ PLAYLIST_SOURCES="url=https://a.example/a.m3u,tuners=2,name=Source A;url=https:/
 | --- | --- | --- | --- | --- |
 | `--recovery-filler-enabled` | `RECOVERY_FILLER_ENABLED` | `true` | No | Enable recovery keepalive during shared-session recovery windows. |
 | `--recovery-filler-mode` | `RECOVERY_FILLER_MODE` | `slate_av` | No | Recovery keepalive mode: `null` (PID `0x1FFF` null packets), `psi` (PAT/PMT packets), or `slate_av` (decodable A/V filler). In `slate_av`, odd/missing profile dimensions are normalized to codec-safe even values before filler startup. |
+| `--recovery-filler-grace-mode` | `RECOVERY_FILLER_GRACE_MODE` | `null` | No | Decoder-neutral keepalive published between stall detection and `--stall-failover-grace` expiry, before the full recovery filler starts: `null`, `psi`, or `none` (start the full filler immediately, previous behavior). Self-healing gaps resume live output with no visible slate cutover. |
+| `--quality-floor-min-bitrate-bps` | `QUALITY_FLOOR_MIN_BITRATE_BPS` | `0` | No | Global minimum sustained source bitrate in bits/second; a graduated source measuring below the floor triggers quality-floor recovery and demotes the source (0 disables). Per-channel and dynamic-block overrides: `quality_floor` in the admin API. |
+| `--quality-floor-min-resolution` | `QUALITY_FLOOR_MIN_RESOLUTION` | `0` | No | Global minimum source video height in pixels, evaluated on the post-graduation profile probe (0 disables). |
+| `--quality-floor-min-fps` | `QUALITY_FLOOR_MIN_FPS` | `0` | No | Global minimum source frame rate, evaluated on the post-graduation profile probe (0 disables). |
 | `--recovery-filler-interval` | `RECOVERY_FILLER_INTERVAL` | `200ms` | No | Keepalive interval for packet modes (`null`/`psi`) while recovery is active (`> 0`). |
 | `--recovery-filler-text` | `RECOVERY_FILLER_TEXT` | `Channel recovering...` | No | Overlay text rendered by `slate_av` recovery filler mode. |
 | `--recovery-filler-enable-audio` | `RECOVERY_FILLER_ENABLE_AUDIO` | `true` | No | Include silent AAC audio track in `slate_av` filler to improve client decoder continuity. |
@@ -183,6 +202,7 @@ PLAYLIST_SOURCES="url=https://a.example/a.m3u,tuners=2,name=Source A;url=https:/
 | `--auto-prioritize-workers` | `AUTO_PRIORITIZE_WORKERS` | `2` | No | Auto-prioritize worker policy: fixed positive worker count, or `auto` to use current available tuner slots. |
 | `--probe-interval` | `PROBE_INTERVAL` | `0` | No | Background source probe interval (`0` disables probing). |
 | `--probe-timeout` | `PROBE_TIMEOUT` | `3s` | No | Per-source timeout for background probes (`<= probe-interval` when enabled). |
+| `--source-profile-freshness` | `SOURCE_PROFILE_FRESHNESS` | `24h` | No | Freshness window for a persisted stream profile before a graduated source runs a new ffprobe. Must be positive. |
 
 ## Rate Limiting and Hardening
 
@@ -194,7 +214,7 @@ PLAYLIST_SOURCES="url=https://a.example/a.m3u,tuners=2,name=Source A;url=https:/
 | `--rate-limit-rps` | `RATE_LIMIT_RPS` | `8` | No | Per-client IP token bucket. `0` disables rate limiting. |
 | `--rate-limit-burst` | `RATE_LIMIT_BURST` | `32` | No | Must be `>= 1` when rate limiting is enabled. |
 | `--rate-limit-max-clients` | `RATE_LIMIT_MAX_CLIENTS` | `4096` | No | Max distinct client-IP limiter entries kept in memory (`0` disables cap). Oldest entries are evicted first when cap is reached. |
-| `--rate-limit-trusted-proxies` | `RATE_LIMIT_TRUSTED_PROXIES` | empty | No | Comma-separated trusted proxy CIDR/IP entries. Forwarded client headers are honored only when the immediate peer IP is trusted. Header precedence: `Forwarded`, then `X-Forwarded-For`, then `X-Real-IP`. Chain headers are resolved right-to-left by peeling trusted hops from the right and selecting the first non-trusted IP; malformed chains (or all-trusted chains) fall back to the peer IP. |
+| `--rate-limit-trusted-proxies` | `RATE_LIMIT_TRUSTED_PROXIES` | empty | No | Comma-separated trusted proxy CIDR/IP entries. Forwarded client headers are honored only when the immediate peer IP is trusted. Header precedence for client-IP resolution is `Forwarded`, then `X-Forwarded-For`, then `X-Real-IP`. Chain headers are resolved right-to-left by peeling trusted hops from the right and selecting the first non-trusted IP; malformed chains (or all-trusted chains) fall back to the peer IP. Trusted peers also control whether forwarded host/scheme headers are accepted for public `BaseURL` / UPnP `LOCATION` generation on HTTP responses. |
 
 ## Tune Backoff Protection
 

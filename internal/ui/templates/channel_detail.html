@@ -108,6 +108,32 @@
       flex: 1;
     }
 
+    input[type="number"] {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 0.92rem;
+      color: var(--text);
+      background: #fff;
+      width: 130px;
+    }
+
+    .floor-editor {
+      display: grid;
+      gap: 6px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      background: #fafdff;
+    }
+
+    .floor-fields {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
     label {
       display: inline-flex;
       align-items: center;
@@ -352,7 +378,7 @@
               <div id="dynamic-source-chips" class="selected-groups"></div>
               <div class="source-picker-controls">
                 <button id="dynamic-source-toggle" type="button">Select Sources</button>
-                <button id="dynamic-source-clear" type="button">All Sources</button>
+                <button id="dynamic-source-clear" type="button">Clear</button>
               </div>
               <div id="dynamic-source-dropdown" class="source-dropdown" hidden></div>
             </div>
@@ -362,8 +388,26 @@
               <input id="dynamic-search-regex" type="checkbox">
               Regex mode
             </label>
+            <div id="dynamic-sync-status" class="meta"></div>
             <div id="dynamic-rule-hint" class="rule-hint"></div>
             <div id="dynamic-rule-warning" class="search-warning" hidden></div>
+          </div>
+
+          <div class="floor-editor">
+            <div class="group-picker-label">Quality Floor (blank = inherit global, 0 = disable at this level)</div>
+            <div class="floor-fields">
+              <label>Min bitrate (bps)
+                <input id="floor-bitrate" type="number" min="0" step="1" placeholder="inherit">
+              </label>
+              <label>Min resolution (px height)
+                <input id="floor-resolution" type="number" min="0" step="1" placeholder="inherit">
+              </label>
+              <label>Min fps
+                <input id="floor-fps" type="number" min="0" step="0.001" placeholder="inherit">
+              </label>
+              <button id="floor-clear" class="secondary" type="button">Clear to Inherit</button>
+            </div>
+            <div id="floor-hint" class="rule-hint"></div>
           </div>
           <button class="primary" type="submit">Save Channel</button>
           <button id="clear-channel-health-btn" class="secondary" type="button">Clear Health + Cooldowns</button>
@@ -408,6 +452,7 @@
       dynamicSourceIds: [],
       dynamicSearchRegex: false,
       playlistSources: [],
+      asyncStatusPollTimer: null,
     };
     const channelPageLimit = 200;
     const sourcePageLimit = 200;
@@ -418,9 +463,14 @@
     const sourcesEmptyEl = document.getElementById("sources-empty");
     const guideNameEl = document.getElementById("guide-name");
     const channelEnabledEl = document.getElementById("channel-enabled");
+    const floorBitrateEl = document.getElementById("floor-bitrate");
+    const floorResolutionEl = document.getElementById("floor-resolution");
+    const floorFPSEl = document.getElementById("floor-fps");
+    const floorHintEl = document.getElementById("floor-hint");
     const dynamicEnabledEl = document.getElementById("dynamic-enabled");
     const dynamicQueryEl = document.getElementById("dynamic-query");
     const dynamicSearchRegexEl = document.getElementById("dynamic-search-regex");
+    const dynamicSyncStatusEl = document.getElementById("dynamic-sync-status");
     const dynamicRuleHintEl = document.getElementById("dynamic-rule-hint");
     const dynamicRuleWarningEl = document.getElementById("dynamic-rule-warning");
     const dynamicGroupInputEl = document.getElementById("dynamic-group-input");
@@ -450,6 +500,82 @@
       }
       dynamicRuleWarningEl.hidden = false;
       dynamicRuleWarningEl.textContent = message;
+    }
+
+    function hasAsyncStatus(status) {
+      return Boolean(
+        status && (
+          status.queued ||
+          status.running ||
+          String(status.last_status || "").trim() ||
+          String(status.last_error || "").trim() ||
+          Number(status.last_success_at || 0) > 0 ||
+          Number(status.last_error_at || 0) > 0 ||
+          Number(status.updated_at || 0) > 0
+        )
+      );
+    }
+
+    function isAsyncStatusActive(status) {
+      return Boolean(status && (status.queued || status.running));
+    }
+
+    function formatAsyncStatusSummary(status, label) {
+      if (!hasAsyncStatus(status)) {
+        return "";
+      }
+
+      const scope = String(label || "dynamic sync").trim() || "dynamic sync";
+      if (status.running) {
+        return `${scope} running`;
+      }
+      if (status.queued) {
+        return `${scope} queued`;
+      }
+
+      const lastStatus = String(status.last_status || "").trim();
+      const lastError = String(status.last_error || "").trim();
+      const lastSuccessAt = formatUnix(status.last_success_at);
+      const lastErrorAt = formatUnix(status.last_error_at);
+
+      if (lastStatus === "success" && lastSuccessAt !== "-") {
+        return `${scope} last succeeded ${lastSuccessAt}`;
+      }
+      if (lastStatus === "error") {
+        if (lastError && lastErrorAt !== "-") {
+          return `${scope} last failed ${lastErrorAt}: ${lastError}`;
+        }
+        if (lastError) {
+          return `${scope} last failed: ${lastError}`;
+        }
+        return `${scope} last failed`;
+      }
+      if (lastStatus === "canceled" && lastErrorAt !== "-") {
+        return `${scope} last canceled ${lastErrorAt}`;
+      }
+      if (lastStatus === "canceled") {
+        return `${scope} last canceled`;
+      }
+      return lastStatus ? `${scope} last ${lastStatus}` : "";
+    }
+
+    function renderDynamicSyncStatus() {
+      const summary = formatAsyncStatusSummary(state.channel?.dynamic_sync, "dynamic sync");
+      dynamicSyncStatusEl.textContent = summary || "Dynamic sync idle.";
+    }
+
+    function syncAsyncStatusPolling() {
+      const shouldPoll = isAsyncStatusActive(state.channel?.dynamic_sync);
+      if (shouldPoll && !state.asyncStatusPollTimer) {
+        state.asyncStatusPollTimer = window.setInterval(() => {
+          loadChannel().catch(handleError);
+        }, 2000);
+        return;
+      }
+      if (!shouldPoll && state.asyncStatusPollTimer) {
+        window.clearInterval(state.asyncStatusPollTimer);
+        state.asyncStatusPollTimer = null;
+      }
     }
 
     function groupAlias(groupNames) {
@@ -720,7 +846,10 @@
       renderDynamicSourceDropdown();
       dynamicQueryEl.value = dynamicRule.search_query;
       dynamicSearchRegexEl.checked = state.dynamicSearchRegex;
+      renderFloor(state.channel.quality_floor);
       renderDynamicRuleWarning(dynamicRule, state.channel.search_warning);
+      renderDynamicSyncStatus();
+      syncAsyncStatusPolling();
     }
 
     async function loadSources() {
@@ -846,12 +975,32 @@
       await loadSources();
     }
 
+    function floorFromForm() {
+      const floor = {};
+      if (floorBitrateEl.value.trim() !== "") floor.min_bitrate_bps = Number(floorBitrateEl.value);
+      if (floorResolutionEl.value.trim() !== "") floor.min_resolution = Number(floorResolutionEl.value);
+      if (floorFPSEl.value.trim() !== "") floor.min_fps = Number(floorFPSEl.value);
+      return floor;
+    }
+
+    function renderFloor(floor) {
+      floorBitrateEl.value = floor?.min_bitrate_bps ?? "";
+      floorResolutionEl.value = floor?.min_resolution ?? "";
+      floorFPSEl.value = floor?.min_fps ?? "";
+      const parts = [];
+      if (floor?.min_bitrate_bps != null) parts.push(`bitrate ≥ ${floor.min_bitrate_bps} bps`);
+      if (floor?.min_resolution != null) parts.push(`resolution ≥ ${floor.min_resolution}p`);
+      if (floor?.min_fps != null) parts.push(`fps ≥ ${floor.min_fps}`);
+      floorHintEl.textContent = parts.length > 0 ? `Override: ${parts.join(", ")}` : "Inheriting global quality floor";
+    }
+
     async function saveChannel(event) {
       event.preventDefault();
 
       const guideName = guideNameEl.value.trim();
       const enabled = Boolean(channelEnabledEl.checked);
       const dynamicRule = dynamicRuleFromForm();
+      const qualityFloor = floorFromForm();
 
       if (!guideName) {
         showStatus("Guide name must not be empty", true);
@@ -861,6 +1010,12 @@
         showStatus("Dynamic rule requires search query when enabled (groups are optional)", true);
         return;
       }
+      for (const value of [qualityFloor.min_bitrate_bps, qualityFloor.min_resolution, qualityFloor.min_fps]) {
+        if (value != null && (!Number.isFinite(value) || value < 0)) {
+          showStatus("Quality floor values must be zero or greater", true);
+          return;
+        }
+      }
 
       const updated = await api(`/api/channels/${channelID}`, {
         method: "PATCH",
@@ -868,6 +1023,7 @@
           guide_name: guideName,
           enabled,
           dynamic_rule: dynamicRule,
+          quality_floor: qualityFloor,
         }),
       });
 
@@ -1011,6 +1167,13 @@
     dynamicSearchRegexEl.addEventListener("change", () => {
       state.dynamicSearchRegex = Boolean(dynamicSearchRegexEl.checked);
       renderDynamicRuleHint(dynamicRuleFromForm());
+    });
+
+    document.getElementById("floor-clear").addEventListener("click", () => {
+      floorBitrateEl.value = "";
+      floorResolutionEl.value = "";
+      floorFPSEl.value = "";
+      renderFloor(null);
     });
 
     document.getElementById("dynamic-group-add").addEventListener("click", () => {

@@ -51,7 +51,7 @@ http://example.com/sports.m3u8
 func TestItemKeyIgnoresVolatileQueryAndFragment(t *testing.T) {
 	inputA := `#EXTM3U
 #EXTINF:-1 tvg-id="bbc.news" group-title="News",BBC News
-http://example.com/stream.ts?token=abc&auth=123#frag
+HTTP://EXAMPLE.COM:80/stream.ts?token=abc&auth=123#frag
 `
 	inputB := `#EXTM3U
 #EXTINF:-1 tvg-id="bbc.news" group-title="News",BBC News

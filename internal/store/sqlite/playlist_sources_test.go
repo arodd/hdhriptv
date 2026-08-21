@@ -300,7 +300,7 @@ func TestPlaylistSourceCRUDUpdateAndDelete(t *testing.T) {
 	}
 	if _, err := store.CreatePlaylistSource(ctx, playlist.PlaylistSourceCreate{
 		Name:        "Unique Name",
-		PlaylistURL: "HTTP://EXAMPLE.COM/backup-a.m3u",
+		PlaylistURL: "HTTP://EXAMPLE.COM:80/backup-a.m3u?token=rotated",
 		TunerCount:  2,
 	}); err == nil {
 		t.Fatal("CreatePlaylistSource(canonical duplicate URL) error = nil, want duplicate-url failure")
@@ -335,7 +335,7 @@ func TestPlaylistSourceCRUDUpdateAndDelete(t *testing.T) {
 	}); err == nil {
 		t.Fatal("UpdatePlaylistSource(case-variant duplicate name) error = nil, want duplicate-name failure")
 	}
-	canonicalVariantURL := "HTTP://EXAMPLE.COM/backup-a.m3u"
+	canonicalVariantURL := "HTTP://EXAMPLE.COM:80/backup-a.m3u?auth=rotated"
 	if _, err := store.UpdatePlaylistSource(ctx, sourceThree.SourceID, playlist.PlaylistSourceUpdate{
 		PlaylistURL: &canonicalVariantURL,
 	}); err == nil {
@@ -513,7 +513,7 @@ func TestDeletePlaylistSourceRemovesOwnedCatalogAndPrunesDynamicSourceReferences
 		SourceIDs:   []int64{primaryPlaylistSourceID, secondary.SourceID},
 		SearchQuery: "delete",
 	}
-	if _, err := store.UpdateChannel(ctx, channel.ChannelID, nil, nil, rule); err != nil {
+	if _, err := store.UpdateChannel(ctx, channel.ChannelID, nil, nil, rule, nil); err != nil {
 		t.Fatalf("UpdateChannel(dynamic rule) error = %v", err)
 	}
 	secondaryOnlyRule := &channels.DynamicSourceRule{
@@ -522,7 +522,7 @@ func TestDeletePlaylistSourceRemovesOwnedCatalogAndPrunesDynamicSourceReferences
 		SourceIDs:   []int64{secondary.SourceID},
 		SearchQuery: "secondary",
 	}
-	if _, err := store.UpdateChannel(ctx, secondaryScopedChannel.ChannelID, nil, nil, secondaryOnlyRule); err != nil {
+	if _, err := store.UpdateChannel(ctx, secondaryScopedChannel.ChannelID, nil, nil, secondaryOnlyRule, nil); err != nil {
 		t.Fatalf("UpdateChannel(secondary scoped dynamic rule) error = %v", err)
 	}
 

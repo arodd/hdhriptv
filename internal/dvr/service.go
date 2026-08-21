@@ -30,6 +30,7 @@ type Store interface {
 	ListChannelsForDVRSyncPaged(ctx context.Context, dvrInstanceID int64, enabledOnly bool, includeDynamic bool, limit, offset int) ([]ChannelMapping, int, error)
 	GetChannelDVRMapping(ctx context.Context, dvrInstanceID, channelID int64) (ChannelMapping, error)
 	UpsertChannelDVRMapping(ctx context.Context, mapping ChannelMapping) (ChannelMapping, error)
+	ApplyChannelDVRMappings(ctx context.Context, mappings []ChannelMapping) error
 	DeleteChannelDVRMapping(ctx context.Context, dvrInstanceID, channelID int64) error
 }
 
@@ -47,28 +48,22 @@ type Service struct {
 
 	mu              sync.RWMutex
 	lastSync        *SyncResult
+	lastReverseSync *ReverseSyncResult
 	cachedLineups   []DVRLineup
 	cachedLineupsAt int64
 }
 
 // ConfigState is the API view of DVR integration state.
 type ConfigState struct {
-	Instance        InstanceConfig `json:"instance"`
-	CachedLineups   []DVRLineup    `json:"cached_lineups,omitempty"`
-	CachedLineupsAt int64          `json:"cached_lineups_at,omitempty"`
-	LastSync        *SyncResult    `json:"last_sync,omitempty"`
+	Instance        InstanceConfig     `json:"instance"`
+	CachedLineups   []DVRLineup        `json:"cached_lineups,omitempty"`
+	CachedLineupsAt int64              `json:"cached_lineups_at,omitempty"`
+	LastSync        *SyncResult        `json:"last_sync,omitempty"`
+	LastReverseSync *ReverseSyncResult `json:"last_reverse_sync,omitempty"`
 }
 
 // TestResult summarizes provider connectivity.
-type TestResult struct {
-	Reachable              bool   `json:"reachable"`
-	Provider               string `json:"provider"`
-	BaseURL                string `json:"base_url"`
-	DeviceChannelCount     int    `json:"device_channel_count"`
-	FilteredChannelCount   int    `json:"filtered_channel_count"`
-	HDHRDeviceID           string `json:"hdhr_device_id,omitempty"`
-	HDHRDeviceFilterActive bool   `json:"hdhr_device_filter_active"`
-}
+type TestResult = ProviderTestResult
 
 // SyncRequest controls sync execution behavior.
 type SyncRequest struct {
@@ -179,6 +174,10 @@ func (s *Service) GetState(ctx context.Context) (ConfigState, error) {
 		copied := cloneSyncResult(*s.lastSync)
 		state.LastSync = &copied
 	}
+	if s.lastReverseSync != nil {
+		copied := cloneReverseSyncResult(*s.lastReverseSync)
+		state.LastReverseSync = &copied
+	}
 	return state, nil
 }
 
@@ -201,6 +200,11 @@ func (s *Service) UpdateConfig(ctx context.Context, instance InstanceConfig) (Co
 	if err != nil {
 		return ConfigState{}, err
 	}
+
+	s.mu.Lock()
+	s.cachedLineups = nil
+	s.cachedLineupsAt = 0
+	s.mu.Unlock()
 
 	state, err := s.GetState(ctx)
 	if err != nil {
@@ -239,28 +243,34 @@ func (s *Service) ListLineups(ctx context.Context, refresh bool) ([]DVRLineup, e
 	return lineups, nil
 }
 
-func (s *Service) TestConnection(ctx context.Context) (TestResult, error) {
-	instance, provider, err := s.mappingProviderForCurrentConfig(ctx)
+func (s *Service) TestConnection(ctx context.Context, req TestRequest) (TestResult, error) {
+	instance, err := s.store.GetDVRInstance(ctx)
 	if err != nil {
 		return TestResult{}, err
 	}
 
-	deviceChannels, err := provider.ListDeviceChannels(ctx)
+	providersToTest, err := providersForTestRequest(instance, req)
 	if err != nil {
 		return TestResult{}, err
 	}
 
-	index := s.buildDeviceChannelIndex(deviceChannels)
+	results := make([]ProviderTestResult, 0, len(providersToTest))
+	for _, providerType := range providersToTest {
+		result, testErr := s.testProviderConnection(ctx, instance, providerType)
+		if testErr != nil {
+			return TestResult{}, testErr
+		}
+		results = append(results, result)
+	}
+	if len(results) == 0 {
+		return TestResult{}, fmt.Errorf("%w: no configured dvr providers to test", ErrDVRSyncConfig)
+	}
 
-	return TestResult{
-		Reachable:              true,
-		Provider:               string(instance.Provider),
-		BaseURL:                instance.BaseURL,
-		DeviceChannelCount:     len(deviceChannels),
-		FilteredChannelCount:   index.FilteredCount,
-		HDHRDeviceID:           s.hdhrDeviceID,
-		HDHRDeviceFilterActive: strings.TrimSpace(s.hdhrDeviceID) != "",
-	}, nil
+	primary := choosePrimaryProviderTestResult(results, instance.Provider)
+	if len(results) > 1 || req.AllProviders {
+		primary.Providers = append([]ProviderTestResult(nil), results...)
+	}
+	return primary, nil
 }
 
 func (s *Service) ReloadLineup(ctx context.Context) error {
@@ -372,6 +382,103 @@ func providerReasonSummary(activeProviders []ProviderType, providerReasons map[P
 		return nil
 	}
 	return parts
+}
+
+func providersForTestRequest(instance InstanceConfig, req TestRequest) ([]ProviderType, error) {
+	requestedProvider := normalizeProviderType(req.Provider)
+	if requestedProvider != "" {
+		switch requestedProvider {
+		case ProviderChannels, ProviderJellyfin:
+			return []ProviderType{requestedProvider}, nil
+		default:
+			return nil, fmt.Errorf("%w: unsupported dvr test provider %q", ErrDVRSyncConfig, req.Provider)
+		}
+	}
+
+	activeProviders := resolvedActiveProviders(instance)
+	if len(activeProviders) == 0 {
+		return []ProviderType{normalizeProviderType(instance.Provider)}, nil
+	}
+	if req.AllProviders {
+		return append([]ProviderType(nil), activeProviders...), nil
+	}
+
+	primaryProvider := normalizeProviderType(instance.Provider)
+	for _, providerType := range activeProviders {
+		if providerType == primaryProvider {
+			return []ProviderType{providerType}, nil
+		}
+	}
+	return []ProviderType{activeProviders[0]}, nil
+}
+
+func choosePrimaryProviderTestResult(results []ProviderTestResult, primaryProvider ProviderType) TestResult {
+	if len(results) == 0 {
+		return TestResult{}
+	}
+
+	normalizedPrimary := normalizeProviderType(primaryProvider)
+	for _, result := range results {
+		if normalizeProviderType(ProviderType(result.Provider)) == normalizedPrimary {
+			return TestResult(result)
+		}
+	}
+	return TestResult(results[0])
+}
+
+func (s *Service) testProviderConnection(
+	ctx context.Context,
+	instance InstanceConfig,
+	providerType ProviderType,
+) (ProviderTestResult, error) {
+	configured := instanceForProvider(instance, providerType)
+	switch normalizeProviderType(providerType) {
+	case ProviderChannels:
+		provider, err := s.buildMappingProvider(configured)
+		if err != nil {
+			return ProviderTestResult{}, err
+		}
+		deviceChannels, err := provider.ListDeviceChannels(ctx)
+		if err != nil {
+			return ProviderTestResult{}, err
+		}
+		index := s.buildDeviceChannelIndex(deviceChannels)
+		return ProviderTestResult{
+			Reachable:              true,
+			Provider:               string(configured.Provider),
+			BaseURL:                configured.BaseURL,
+			DeviceChannelCount:     len(deviceChannels),
+			FilteredChannelCount:   index.FilteredCount,
+			HDHRDeviceID:           s.hdhrDeviceID,
+			HDHRDeviceFilterActive: strings.TrimSpace(s.hdhrDeviceID) != "",
+		}, nil
+	case ProviderJellyfin:
+		provider, err := s.buildLineupReloadProvider(configured)
+		if err != nil {
+			return ProviderTestResult{}, err
+		}
+		preflighter, ok := provider.(interface {
+			Preflight(context.Context, string) (JellyfinPreflightResult, error)
+		})
+		if !ok {
+			return ProviderTestResult{}, fmt.Errorf("jellyfin provider preflight is not supported")
+		}
+		preflight, err := preflighter.Preflight(ctx, s.hdhrDeviceID)
+		if err != nil {
+			return ProviderTestResult{}, err
+		}
+		return ProviderTestResult{
+			Reachable:              true,
+			Provider:               string(configured.Provider),
+			BaseURL:                configured.BaseURL,
+			HDHRDeviceID:           s.hdhrDeviceID,
+			HDHRDeviceFilterActive: strings.TrimSpace(s.hdhrDeviceID) != "",
+			SelectedTunerHostID:    preflight.SelectedTunerHostID,
+			TunerHostCount:         preflight.TunerHostCount,
+		}, nil
+	default:
+		return ProviderTestResult{}, fmt.Errorf("%w: unsupported dvr test provider %q", ErrUnsupportedProvider, providerType)
+	}
 }
 
 func (s *Service) reloadLineup(ctx context.Context, instance InstanceConfig, provider LineupReloadProvider) error {
@@ -681,6 +788,7 @@ func (s *Service) reverseSyncMappings(
 		return ReverseSyncResult{}, fmt.Errorf("fetch lineup custom mapping %q: %w", lineupID, err)
 	}
 
+	pendingMappings := make([]ChannelMapping, 0, len(channels))
 	for _, mapping := range channels {
 		result.CandidateCount++
 
@@ -741,14 +849,18 @@ func (s *Service) reverseSyncMappings(
 		if dryRun {
 			continue
 		}
+		pendingMappings = append(pendingMappings, next)
+	}
 
-		if _, err := s.store.UpsertChannelDVRMapping(ctx, next); err != nil {
-			return ReverseSyncResult{}, fmt.Errorf("persist reverse mapping for channel_id=%d lineup=%s: %w", mapping.ChannelID, lineupID, err)
+	if !dryRun && len(pendingMappings) > 0 {
+		if err := s.store.ApplyChannelDVRMappings(ctx, pendingMappings); err != nil {
+			return ReverseSyncResult{}, fmt.Errorf("persist reverse sync mappings for lineup=%s: %w", lineupID, err)
 		}
 	}
 
 	result.FinishedAt = time.Now().UTC().Unix()
 	result.DurationMS = time.Since(start).Milliseconds()
+	s.setLastReverseSync(result)
 	return result, nil
 }
 
@@ -1339,6 +1451,13 @@ func (s *Service) setLastSync(result SyncResult) {
 	s.lastSync = &copied
 }
 
+func (s *Service) setLastReverseSync(result ReverseSyncResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copied := cloneReverseSyncResult(result)
+	s.lastReverseSync = &copied
+}
+
 func cloneSyncResult(result SyncResult) SyncResult {
 	copied := result
 	if result.Lineups != nil {
@@ -1352,6 +1471,14 @@ func cloneSyncResult(result SyncResult) SyncResult {
 		for lineupID, patch := range result.PatchPreview {
 			copied.PatchPreview[lineupID] = cloneStringMap(patch)
 		}
+	}
+	return copied
+}
+
+func cloneReverseSyncResult(result ReverseSyncResult) ReverseSyncResult {
+	copied := result
+	if result.Warnings != nil {
+		copied.Warnings = append([]string(nil), result.Warnings...)
 	}
 	return copied
 }

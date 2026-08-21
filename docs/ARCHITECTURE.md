@@ -80,7 +80,9 @@ Persistence is SQLite (`internal/store/sqlite/store.go`) with migrations under
      bounded worker concurrency (`playlist_sync_source_concurrency`).
      Default worker count `1` preserves sequential behavior; higher values
      are opt-in and process sources in parallel while preserving per-source
-     upsert/deactivation semantics and source-order result summaries
+     upsert/deactivation semantics and source-order result summaries. Each
+     capped HTTP response is fully parsed before SQLite upsert begins, keeping
+     database latency outside the response-body timeout.
    - records per-source sync outcome (item count, duration, success/failure)
      and emits per-source Prometheus metrics
    - reconcile channel sources via `internal/reconcile/reconcile.go`
@@ -268,6 +270,12 @@ Behavior notes:
   `GetCurrentConnectionInfo`) and `ContentDirectory`
   (`GetSearchCapabilities`, `GetSortCapabilities`, `GetSystemUpdateID`,
   `Browse`).
+- UPnP device descriptions do not advertise `eventSubURL`, and SCPD state
+  variables are marked non-evented because the project does not implement GENA
+  `SUBSCRIBE` / `UNSUBSCRIBE`.
+- `ContentDirectory` capability actions currently return empty capability
+  strings, and `Browse` treats `SortCriteria` as a compatibility-only input
+  with no server-side sorting semantics.
 - `stream.Handler.ServeHTTP` applies the global tune-backoff gate only when a
   request would create a new shared session/source startup.
   - If a session for that channel is already active or pending, additional

@@ -101,6 +101,10 @@ Operational behavior:
 Useful fields:
 
 - `attempt` on `completed` phase events (`initial_sync_phase=completed`).
+- `attempt_timeout` and `retry_budget` on the scheduled phase event. These
+  come from `INITIAL_PLAYLIST_SYNC_ATTEMPT_TIMEOUT` (default `5m`) and
+  `INITIAL_PLAYLIST_SYNC_RETRY_BUDGET` (default `6m`); the attempt default
+  remains above the observed three-minute production refresh floor.
 - `duration` on both `completed` and `failed` phase events, including readiness-gate failures.
 - `error` on `failed` events.
 
@@ -315,6 +319,13 @@ to your traffic profile after collecting at least several days of baseline.
 |-------|---------------|----------------|
 | Source read-pause rate by reason | `sum by (reason) (rate(stream_source_read_pause_events_total[5m]))` | Distinguishes upstream starvation (`recovered`) from expected shutdown/cancel churn (`ctx_cancel`, `pump_exit`). |
 | Source read-pause duration p95 | `histogram_quantile(0.95, sum by (le, reason) (rate(stream_source_read_pause_seconds_bucket[5m])))` | Shows whether pauses are brief blips or sustained stalls likely to drain DVR client buffers. |
+| Soft gaps by outcome | `sum by (outcome) (rate(stream_soft_gaps_total[5m]))` | Distinguishes gaps recovered by the original FFmpeg producer from hard escalation. |
+| Soft-gap duration p95 | `histogram_quantile(0.95, sum by (le) (rate(stream_soft_gap_seconds_bucket[5m])))` | Verifies grace covers normal reconnect gaps without masking long outages. |
+| Early hard-recovery rate | `sum(rate(stream_hard_recoveries_total{phase="early"}[30m]))` | Tracks the first hard recovery within 60 seconds of initial source selection. Later cycles in the same tune are classified `steady`, so the admission-normalized ratio is not multiplied by recovery churn. Alert only with a minimum tune/admission sample. |
+| Probation outcomes | `sum by (outcome) (rate(stream_source_probation_total[30m]))` | Shows whether selected sources graduate, complete healthy short sessions through `clean_idle`, or fail before success is recorded. |
+| Startup admission latency | `histogram_quantile(0.95, sum by (le, phase) (rate(stream_startup_admission_seconds_bucket[30m])))` | Detects tune-latency regressions from strict initial random-access admission. |
+| Profile-probe outcomes | `sum by (result) (rate(stream_profile_probe_total[30m]))` | Separates post-graduation timeout/upstream/decode failures without high-cardinality error labels. |
+| Profile-probe scope overflow | `increase(stream_profile_probe_scope_overflow_total[30m])` | Reveals when more than 256 provider scopes are simultaneously active and probes are using the fixed 16-shard fallback. Sustained growth warrants checking unexpected provider/source cardinality. |
 | Slow-skip event rate | `sum(rate(stream_slow_skip_events_total[5m]))` | Indicates subscribers repeatedly falling behind the publish window. |
 | Write-pressure timeout/short-write/unsupported rate | `sum(rate(stream_subscriber_write_deadline_timeouts_total[5m]))`, `sum(rate(stream_subscriber_write_short_writes_total[5m]))`, and `sum(rate(stream_subscriber_write_deadline_unsupported_total[5m]))` | Detects downstream client/network write pressure and unsupported deadline fallback paths before widespread disconnects. |
 | Bounded-close timeout/suppression | `sum(rate(stream_close_with_timeout_timeouts_total[5m]))` and `sum(rate(stream_close_with_timeout_suppressed_total[5m]))` | Surfaces shutdown/cleanup pressure and worker-budget saturation. |
@@ -335,6 +346,9 @@ It combines Prometheus and Loki release health signals into one view:
 - warning/error log rates over deploy windows
 - close-path invariant counters (timeouts, late-abandoned, release-underflow)
 - write-pressure / slow-skip and source read-pause rates
+- early hard-recovery ratio, soft-gap outcomes, and live/source gap quantiles
+- source-probation graduation/failure rates and startup admission latency/outcomes
+- sanitized profile-probe result classes and subscriber disconnects by live/soft/hard phase
 - per-source tuner utilization and playlist-sync latency/error trends
 - release lifecycle logs (`starting server`, `phase=app_version_sync`, `job finished`)
 
@@ -352,6 +366,8 @@ Import instructions and datasource mapping details are in:
 | Warning | `sum(rate(stream_subscriber_write_deadline_timeouts_total[5m])) > 0` for `10m` | Downstream write pressure is active; review subscriber network paths and lag policy settings. |
 | Warning | `sum(rate(stream_subscriber_write_deadline_unsupported_total[5m])) > 0` for `10m` | Write-deadline fallback is active; investigate transport/proxy paths that do not support deadlines. |
 | Warning | `sum(rate(stream_slow_skip_events_total[5m])) > 0` for `10m` | Slow-client lag compensation is frequently engaged; verify buffer and subscriber lag settings. |
+| Warning | Early hard-recovery ratio above `5%` for `30m`, gated on at least `10` successful initial admissions | Correlate `session_id` across admission, FFmpeg timeout/reconnect, soft-gap, probation, and hard-recovery logs. Compare against the pre-change 11.3% baseline. |
+| Warning | `sum(rate(stream_soft_gaps_total{outcome="escalated"}[15m])) / clamp_min(sum(rate(stream_soft_gaps_total[15m])), 0.000000001) > 0.10` for `30m` | More than 10% of gaps reach hard recovery; inspect timeout-budget warning and provider reconnect duration before changing grace. |
 
 ### Source read-pause metric migration note
 
@@ -408,6 +424,16 @@ The function:
    format `bit_rate` > stream tag `variant_bitrate`
    (`firstPositiveInt64`).
 
+For shared sessions, this out-of-band probe is deliberately not part of tune
+admission and does not run while the selected source is probationary. It starts
+only after the source graduates its continuous-health window, is skipped when a
+persisted profile is newer than `SOURCE_PROFILE_FRESHNESS` (default 24 hours),
+coalesces identical URLs, and serializes distinct URLs per provider host.
+Selection-generation checks discard
+late results after reselection. An in-band profile path remains a possible
+future optimization; the current implementation retains bounded post-graduation
+`ffprobe` for metadata that the startup PAT/PMT inventory does not provide.
+
 Operational note:
 
 - Startup logs include `ffprobe_path` and `ffmpeg_path` resolution so operators
@@ -447,6 +473,10 @@ subsystem for source quality ranking.
 
 `internal/stream/url_sanitize.go` implements credential and token redaction
 for all user-visible URL output.
+
+The automation analyzer also sanitizes stderr/stdout snippets before they are
+persisted into `stream_metrics.error`, so cached auto-prioritize probe
+failures do not retain raw upstream URLs or query tokens.
 
 ### SanitizeURLForLog
 
@@ -699,12 +729,17 @@ valid font for the family Sans`.
 - Startup initial playlist sync is scheduled only after the primary HTTP listener answers `/healthz` readiness probes to avoid startup-window DVR reload races against an unopened listener.
 - DVR lineup reload after playlist sync is optimistic: reload failures do not
   fail playlist sync and are surfaced through logs and job summary fields
-  (`dvr_lineup_reload_status=unknown`,
-  `dvr_lineup_reload_skip_reason=reload_error`).
+  (`summary.dvr_lineup.status="unknown"`,
+  `summary.dvr_lineup.skip_reason="reload_error"`).
 - Startup sync emits structured log records (`msg="initial playlist sync phase"`) with `initial_sync_phase=scheduled_after_listener_start|completed|failed` and includes attempt/duration metadata on completion.
 - Periodic refresh uses the automation schedule in `jobs.playlist_sync.cron`. All enabled sources share a single cron schedule.
 - `--refresh-schedule` / `REFRESH_SCHEDULE` and the UI/API automation settings update the same persisted schedule keys.
 - Source refresh worker concurrency is controlled by `--playlist-sync-source-concurrency` / `PLAYLIST_SYNC_SOURCE_CONCURRENCY` (default `1`, max `16`). `1` keeps sequential behavior; higher values enable bounded parallel source refresh.
+- Each source response is capped by `--playlist-max-response-bytes` /
+  `PLAYLIST_MAX_RESPONSE_BYTES` (default 64 MiB), then fully parsed before its
+  SQLite transaction starts. Parsed item graphs can be larger than wire bytes,
+  so concurrent source refreshes multiply peak ingest memory; keep concurrency
+  at `1` unless the host is sized for multiple capped playlists.
 - Scheduler overlap contention is handled by a coalesced deferred catch-up policy with bounded exponential backoff (instead of dropping overlapping scheduled ticks).
 - Per-source manual sync: `POST /api/admin/jobs/playlist-sync/run?source_id=N` syncs a single source without affecting other sources.
 - Playlist upsert behavior (per source):
@@ -715,7 +750,7 @@ valid font for the family Sans`.
 - Published channel behavior:
   - channels are ordered explicitly
   - guide numbers are contiguous and start at `--traditional-guide-start` (default `100`)
-  - startup validates existing traditional channel numbering against `--traditional-guide-start` and auto-renumbers when drift is detected
+  - startup validates existing traditional channel numbering against `--traditional-guide-start`, aborts when the effective traditional range would overlap the reserved dynamic block range (`10000+`), and auto-renumbers when drift is detected
   - add/remove/reorder operations renumber guide numbers to keep them dense
   - `/ui/catalog` supports a rapid source-add workflow:
     - choose one target channel once in the toolbar
@@ -767,6 +802,8 @@ valid font for the family Sans`.
 - By default, DVR mapping/sync workflows target traditional channels only; set `include_dynamic=true` on sync APIs only when you intentionally want dynamic generated channels included.
 - In `configured_only` mode, forward sync updates only configured channels.
 - In `mirror_device` mode, forward sync also clears unmatched provider mappings to mirror current hdhriptv state.
+- `POST /api/admin/dvr/test` defaults to testing all configured `active_providers`; use `?provider=channels` or `?provider=jellyfin` (or the same JSON `provider` field) to scope the preflight to one provider.
+- Detached DVR sync and reverse-sync requests continue after client disconnect, but the admin handler waits for admitted detached work during shutdown and cancels it before exit.
 - Forward/reverse sync endpoints are intended for the `channels` DVR provider.
   Jellyfin provider mode is for lineup refresh orchestration (`ReloadLineup`)
   and does not implement custom mapping APIs.
@@ -781,6 +818,10 @@ valid font for the family Sans`.
   - legacy `base_url` maps to Channels DVR base URL.
 - Jellyfin post-sync reload requires both `jellyfin_base_url` and
   `jellyfin_api_token`.
+- Jellyfin connection tests are preflight-only: they validate credentials,
+  HDHR device visibility, and tuner-host selection, returning
+  `selected_tuner_host_id` / `tuner_host_count` without triggering a lineup
+  refresh POST.
 - hdhriptv Jellyfin requests use header auth only:
   `X-Emby-Token: <token>`.
   `api_key` query-token auth is not used by the provider implementation.
@@ -799,15 +840,15 @@ valid font for the family Sans`.
     `jellyfin_base_url` and `jellyfin_api_token` are configured.
   - Provider-local build/reload failures are aggregated while healthy
     providers continue in the same fan-out pass.
-  - Mixed outcomes are reported as `dvr_lineup_reload_status=partial`.
-  - All-provider failures are reported as `dvr_lineup_reload_status=failed`.
+  - Mixed outcomes are reported as `summary.dvr_lineup.status="partial"`.
+  - All-provider failures are reported as `summary.dvr_lineup.status="failed"`.
   - Provider reason details (skips and failures) are encoded in
-    `dvr_lineup_reload_skip_reason` (for example
+    `summary.dvr_lineup.skip_reason` (for example
     `jellyfin:missing_jellyfin_api_token` or
     `channels:reload_lineup_failed:...`).
-  - Job summaries include
-    `dvr_lineup_reload_status=<disabled|reloaded|partial|failed|skipped>`
-    and `dvr_lineup_reload_skip_reason=<reason>`.
+  - Playlist-sync job summaries are JSON documents; inspect
+    `summary.dvr_lineup.status` and `summary.dvr_lineup.skip_reason` after
+    decoding the stored summary payload.
 
 ### Job Status Interpretation
 
@@ -874,6 +915,7 @@ Additional ffmpeg startup toggles:
 - Per-client IP rate limiting via token bucket:
   - configured by `RATE_LIMIT_RPS`, `RATE_LIMIT_BURST`, and `RATE_LIMIT_MAX_CLIENTS`
   - for reverse-proxy deployments, set `RATE_LIMIT_TRUSTED_PROXIES` so client identity is derived from trusted forwarded headers instead of collapsing all traffic to the proxy IP
+  - the same trusted-proxy list also gates forwarded host/scheme acceptance for public discovery and UPnP HTTP responses (`BaseURL`, `LineupURL`, `LOCATION`, `URLBase`, `PresentationURL`)
   - `Forwarded`/`X-Forwarded-For` chains are interpreted from right to left; trusted proxy hops are stripped from the right and the first non-trusted hop is used as the limiter key
   - returns HTTP `429` when exceeded
   - stale client entries are incrementally evicted and limiter-map cardinality can be capped to avoid unbounded growth
@@ -1081,8 +1123,8 @@ backoff. The following metrics provide contention/freshness visibility:
 | `job_scheduler_deferred_pending` | gauge | `job_name` | `1` when a deferred catch-up run is pending for the job. |
 | `job_scheduler_deferred_backoff_seconds` | gauge | `job_name` | Current deferred retry backoff duration. |
 | `job_scheduler_deferred_age_seconds` | gauge | `job_name` | Age of the pending deferred catch-up run. |
-| `job_scheduler_last_success_timestamp_seconds` | gauge | `job_name` | Unix timestamp of the last successful schedule-triggered run. |
-| `job_scheduler_freshness_seconds` | gauge | `job_name` | Current age since the last successful schedule-triggered run. |
+| `job_scheduler_last_success_timestamp_seconds` | gauge | `job_name` | Unix timestamp of the last successful schedule-triggered run. The scheduler persists this state durably per job, so long failure streaks do not require paging through unbounded job history after restart. |
+| `job_scheduler_freshness_seconds` | gauge | `job_name` | Deprecated callback-sampled freshness snapshot; derive live freshness from `time() - job_scheduler_last_success_timestamp_seconds`. |
 
 ### Discovery Tuner-Count Cap
 
@@ -1204,17 +1246,19 @@ is preserved in backups taken before the migration ran.
 - In ffmpeg modes, validate `FFMPEG_PATH` and local ffmpeg installation.
 - For analyzer/profile-probe failures, validate `FFPROBE_PATH` (or `--ffprobe-path`) and confirm the selected value in startup logs (`ffprobe_path`).
 - For `ffmpeg-copy` startup-timeout errors, increase `STARTUP_TIMEOUT` and/or tune startup detection (`FFMPEG_STARTUP_PROBESIZE_BYTES`, `FFMPEG_STARTUP_ANALYZEDURATION`) so ffmpeg emits initial bytes before failover deadline.
-- If initial startup frequently times out on random-access gating but recovery continuity still needs strict cutover behavior, keep `STARTUP_RANDOM_ACCESS_RECOVERY_ONLY=true` (the default) so random-access enforcement applies only during recovery cycles.
+- Initial and recovery startup enforce random-access parity by default (`STARTUP_RANDOM_ACCESS_RECOVERY_ONLY=false`). If initial startup frequently times out while recovery still needs strict cutover behavior, set `STARTUP_RANDOM_ACCESS_RECOVERY_ONLY=true` as a scoped compatibility rollback and investigate sparse keyframes/provider startup latency.
 - Startup expects both video and audio components. Startup is accepted only when inventory reaches `video_audio`; `video_only`, `audio_only`, `undetected`, and `unknown` startup component states are all treated as startup failures. Inspect diagnostics in logs and `/api/admin/tuners` (`source_startup_component_state`, `source_startup_video_streams`, `source_startup_audio_streams`). For random-access startup, compare `source_startup_probe_raw_bytes` vs `source_startup_probe_trimmed_bytes` and monitor `source_startup_probe_cutover_offset`/`source_startup_probe_dropped_bytes` to see how much pre-IDR data is discarded before stream handoff.
 - High random-access cutover (>=75% dropped from startup probe) emits `shared session startup probe cutover warning` log events with bounded coalescing metadata (`source_startup_probe_cutover_warn_logs_coalesced`) to reduce repetitive log spam under rapid recovery churn.
 - The runtime automatically retries once with relaxed startup probe/analyze settings (`source_startup_retry_relaxed_probe=true`) when startup detection initially appears component-incomplete. Startup is accepted only when inventory reaches `video_audio`; if the relaxed retry fails or still reports incomplete inventory, startup fails and failover continues.
 - If DVR logs show disconnects after no data for several seconds, reduce `BUFFER_PUBLISH_FLUSH_INTERVAL`, confirm producer pacing (`PRODUCER_READRATE=1`), and confirm recovery keepalive remains enabled (`RECOVERY_FILLER_ENABLED=true`, default). For picky clients, try `RECOVERY_FILLER_MODE=slate_av` (decodable filler) or `RECOVERY_FILLER_MODE=psi` before `null`.
+- Correlate FFmpeg timeout/reconnect lines by `session_id`, `source_id`, and `source_startup_attempt_id`; the attempt ID is allocated independently so failed candidates cannot borrow a later source selection's generation. Correlate the selected session's soft-gap events with `source_selection_generation`. A self-recovered gap should log `shared session soft gap recovered` with no recovery-cycle increment. `shared session soft gap ended` means EOF/session shutdown won without grace expiry; repeated `shared session soft gap escalated` events indicate `STALL_DETECT + STALL_FAILOVER_GRACE` may be shorter than the provider's reconnect envelope. Inspect the startup timing warning before increasing either threshold.
 - For ffmpeg source pacing, start with `PRODUCER_READRATE=1` and `PRODUCER_READRATE_CATCHUP=1.15` to `1.5`. Increase catch-up gradually when post-stall lag persists. Keep `PRODUCER_READRATE_CATCHUP >= PRODUCER_READRATE`; avoid very high catch-up rates unless needed because aggressive catch-up can amplify downstream burst pressure.
 - For `RECOVERY_FILLER_MODE=slate_av`, odd source resolutions (for example `853x480`) are normalized to even dimensions for `libx264`/`yuv420p` encoder safety. Use debug logs to confirm normalization and watch `/api/admin/tuners` keepalive fallback counters if the session still degrades to `psi`/`null`.
 - If recovery resumes cleanly but playback is far behind live edge, inspect `/api/admin/tuners` keepalive telemetry:
   - sustained high `recovery_keepalive_rate_bytes_per_second` relative to `recovery_keepalive_expected_rate_bytes_per_second`,
   - `recovery_keepalive_realtime_multiplier` significantly above `1.0` when profile bitrate is known,
   - non-zero `recovery_keepalive_guardrail_count` indicating safety fallback was required.
+- Quality floors (`QUALITY_FLOOR_MIN_BITRATE_BPS`, `QUALITY_FLOOR_MIN_RESOLUTION`, `QUALITY_FLOOR_MIN_FPS`; all default `0` = disabled) automatically trigger recovery with `recovery_reason=quality_floor` and demote the offending source when a graduated stream measures below the floor. Resolution/fps are checked on the post-graduation profile probe; bitrate on the live lifetime-average estimate. Per-channel and dynamic-block overrides (`quality_floor` in the admin API/UI) take precedence — an explicit `0` disables that metric at that level. Violations log `shared session quality floor violated` with `metric`/`measured`/`floor`; if a channel repeatedly recovers for quality reasons, check whether its sources genuinely under-deliver before loosening the floor.
 
 ### Windows FFmpeg Setup and Startup Pattern
 
@@ -1309,6 +1353,7 @@ Rapid rollback switches (if diagnostic verbosity needs to be reduced immediately
 ### Auth Problems
 
 - HTTP `401`: credentials are missing or wrong.
+- Startup exits with configuration error when `ADMIN_AUTH` is empty and any HTTP listener is non-loopback. Either configure `ADMIN_AUTH`, bind listeners to loopback-only addresses, or set `ALLOW_OPEN_ADMIN=true` for temporary insecure compatibility.
 - HTTP `500` on all admin routes: `ADMIN_AUTH` format is invalid; use `user:pass`.
 
 ### Clients Ignore Advertised Port

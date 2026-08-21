@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +21,9 @@ const (
 	BitrateModeMetadataThenSample = "metadata_then_sample"
 	ffmpegSampleStderrCaptureMax  = 64 * 1024
 )
+
+var analyzerURLPattern = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+\-.]*://[^\s'"<>]+`)
+var analyzerTokenPattern = regexp.MustCompile(`(?i)\b(token|access_token|auth|apikey|api_key|password|passwd|pw|sig|signature)=([^&\s]+)`)
 
 // Config controls ffprobe/ffmpeg stream analysis behavior.
 type Config struct {
@@ -142,16 +147,16 @@ func (a *FFmpegAnalyzer) probeWithFFprobe(ctx context.Context, streamURL string)
 
 	out, err := cmd.Output()
 	if err != nil {
-		detail := compactOutput(stderr.Bytes())
+		detail := compactOutputRedacted(stderr.Bytes())
 		if detail == "no output" {
-			detail = compactOutput(out)
+			detail = compactOutputRedacted(out)
 		}
 		return Metrics{}, fmt.Errorf("ffprobe failed: %w: %s", err, detail)
 	}
 
 	var payload ffprobeOutput
 	if err := json.Unmarshal(out, &payload); err != nil {
-		return Metrics{}, fmt.Errorf("decode ffprobe JSON: %w: %s", err, compactOutput(out))
+		return Metrics{}, fmt.Errorf("decode ffprobe JSON: %w: %s", err, compactOutputRedacted(out))
 	}
 	if len(payload.Streams) == 0 {
 		return Metrics{}, fmt.Errorf("ffprobe returned no video streams")
@@ -272,7 +277,7 @@ func (a *FFmpegAnalyzer) measureBitrate(ctx context.Context, streamURL string) (
 	stderrErr := <-stderrDone
 
 	if waitErr != nil {
-		return 0, fmt.Errorf("ffmpeg sample failed: %w: %s", waitErr, compactOutput(stderrCapture.Bytes()))
+		return 0, fmt.Errorf("ffmpeg sample failed: %w: %s", waitErr, compactOutputRedacted(stderrCapture.Bytes()))
 	}
 	if stdoutResult.err != nil && !errors.Is(stdoutResult.err, io.EOF) {
 		return 0, fmt.Errorf("read ffmpeg sample output: %w", stdoutResult.err)
@@ -416,4 +421,40 @@ func compactOutput(out []byte) string {
 		return text[:300] + "..."
 	}
 	return text
+}
+
+func compactOutputRedacted(out []byte) string {
+	return redactAnalyzerSecrets(compactOutput(out))
+}
+
+func redactAnalyzerSecrets(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" || text == "no output" {
+		return text
+	}
+	text = analyzerURLPattern.ReplaceAllStringFunc(text, redactAnalyzerURLLiteral)
+	text = analyzerTokenPattern.ReplaceAllString(text, `${1}=<redacted>`)
+	return text
+}
+
+func redactAnalyzerURLLiteral(raw string) string {
+	trimmed, suffix := trimAnalyzerURLSuffix(raw)
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "<redacted-url>" + suffix
+	}
+	return parsed.Scheme + "://" + parsed.Host + "/<redacted>" + suffix
+}
+
+func trimAnalyzerURLSuffix(raw string) (string, string) {
+	end := len(raw)
+	for end > 0 {
+		switch raw[end-1] {
+		case '.', ',', ';', ')', ']', '}':
+			end--
+		default:
+			return raw[:end], raw[end:]
+		}
+	}
+	return "", raw
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/arodd/hdhriptv/internal/channels"
+	httpmw "github.com/arodd/hdhriptv/internal/http/middleware"
 )
 
 // ChannelsProvider provides enabled published channels for lineup responses.
@@ -29,6 +30,9 @@ type Config struct {
 	DeviceID     string
 	DeviceAuth   string
 	TunerCount   int
+	// TrustedProxyCIDRs controls when forwarded host/scheme headers are
+	// accepted for public URL generation.
+	TrustedProxyCIDRs []string
 	// ContentDirectoryUpdateIDCacheTTL controls how long GetSystemUpdateID values are cached.
 	ContentDirectoryUpdateIDCacheTTL time.Duration
 }
@@ -46,6 +50,7 @@ type Handler struct {
 	contentDirectoryUpdateIDCacheValue int
 	contentDirectoryUpdateIDCacheAt    time.Time
 	contentDirectoryUpdateIDCacheTTL   time.Duration
+	trustedProxyCIDRs                  []string
 
 	contentDirectoryUpdateIDRefreshMu    sync.Mutex
 	contentDirectoryUpdateIDRefreshWait  chan struct{}
@@ -69,6 +74,7 @@ func NewHandler(cfg Config, channelsProvider ChannelsProvider) *Handler {
 		deviceID:                         strings.ToUpper(strings.TrimSpace(cfg.DeviceID)),
 		deviceAuth:                       strings.TrimSpace(cfg.DeviceAuth),
 		contentDirectoryUpdateIDCacheTTL: contentDirectoryUpdateIDCacheTTL,
+		trustedProxyCIDRs:                append([]string(nil), cfg.TrustedProxyCIDRs...),
 	}
 	handler.SetDiscoveryAdvertisedTunerCount(cfg.TunerCount)
 	return handler
@@ -109,7 +115,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 }
 
 func (h *Handler) DiscoverJSON(w http.ResponseWriter, r *http.Request) {
-	baseURL := BaseURL(r)
+	baseURL := h.baseURL(r)
 	resp := DiscoverResponse{
 		FriendlyName: h.friendlyName,
 		DeviceID:     h.deviceID,
@@ -127,7 +133,7 @@ func (h *Handler) DiscoverJSON(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) LineupJSON(w http.ResponseWriter, r *http.Request) {
-	entries, err := h.lineupEntriesForRequest(r.Context(), r, BaseURL(r), false)
+	entries, err := h.lineupEntriesForRequest(r.Context(), r, h.baseURL(r), false)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("build lineup: %v", err), http.StatusInternalServerError)
 		return
@@ -148,7 +154,7 @@ func (h *Handler) LineupJSON(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) LineupM3U(w http.ResponseWriter, r *http.Request) {
-	entries, err := h.lineupEntriesForRequest(r.Context(), r, BaseURL(r), false)
+	entries, err := h.lineupEntriesForRequest(r.Context(), r, h.baseURL(r), false)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("build lineup: %v", err), http.StatusInternalServerError)
 		return
@@ -164,7 +170,7 @@ func (h *Handler) LineupM3U(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) LineupXML(w http.ResponseWriter, r *http.Request) {
-	entries, err := h.lineupEntriesForRequest(r.Context(), r, BaseURL(r), true)
+	entries, err := h.lineupEntriesForRequest(r.Context(), r, h.baseURL(r), true)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("build lineup: %v", err), http.StatusInternalServerError)
 		return
@@ -191,7 +197,7 @@ func (h *Handler) LineupStatusJSON(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *Handler) DeviceDescriptionXML(w http.ResponseWriter, r *http.Request) {
-	baseURL := BaseURL(r)
+	baseURL := h.baseURL(r)
 	payload := UPnPRootDescription{
 		XMLNS:   "urn:schemas-upnp-org:device-1-0",
 		Spec:    UPnPSpecVersion{Major: 1, Minor: 0},
@@ -211,14 +217,12 @@ func (h *Handler) DeviceDescriptionXML(w http.ResponseWriter, r *http.Request) {
 					ServiceID:   "urn:upnp-org:serviceId:ConnectionManager",
 					SCPDURL:     UPnPConnectionSCPDPath,
 					ControlURL:  UPnPConnectionControlPath,
-					EventSubURL: UPnPConnectionEventPath,
 				},
 				{
 					ServiceType: UPnPServiceTypeContentDir,
 					ServiceID:   "urn:upnp-org:serviceId:ContentDirectory",
 					SCPDURL:     UPnPContentDirectorySCPDPath,
 					ControlURL:  UPnPContentDirectoryControlPath,
-					EventSubURL: UPnPContentDirectoryEventPath,
 				},
 			},
 		},
@@ -376,23 +380,19 @@ func (h *Handler) lineupEntriesForRequest(ctx context.Context, r *http.Request, 
 }
 
 func BaseURL(r *http.Request) string {
-	scheme := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-	if scheme == "" {
-		scheme = "http"
-		if r.TLS != nil {
-			scheme = "https"
-		}
-	}
+	return BaseURLWithTrustedProxyCIDRs(r, nil)
+}
 
-	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
-	if host == "" {
-		host = strings.TrimSpace(r.Host)
-	}
-	if host == "" {
-		host = "localhost"
-	}
-
+func BaseURLWithTrustedProxyCIDRs(r *http.Request, trustedProxyCIDRs []string) string {
+	scheme, host := httpmw.PublicRequestSchemeHost(r, trustedProxyCIDRs)
 	return scheme + "://" + host
+}
+
+func (h *Handler) baseURL(r *http.Request) string {
+	if h == nil {
+		return BaseURL(r)
+	}
+	return BaseURLWithTrustedProxyCIDRs(r, h.trustedProxyCIDRs)
 }
 
 func writeJSON(w http.ResponseWriter, code int, payload any) {

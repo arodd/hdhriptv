@@ -211,14 +211,14 @@ func (h *Handler) ContentDirectoryControl(w http.ResponseWriter, r *http.Request
 	switch request.ActionName {
 	case "GetSearchCapabilities":
 		writeSOAPActionResponse(w, UPnPServiceTypeContentDir, "GetSearchCapabilities", []soapResponseArg{
-			{Name: "SearchCaps", Value: "dc:title,upnp:class"},
+			{Name: "SearchCaps", Value: ""},
 		})
 	case "GetSortCapabilities":
 		writeSOAPActionResponse(w, UPnPServiceTypeContentDir, "GetSortCapabilities", []soapResponseArg{
-			{Name: "SortCaps", Value: "dc:title"},
+			{Name: "SortCaps", Value: ""},
 		})
 	case "GetSystemUpdateID":
-		updateID, updateErr := h.currentContentDirectoryUpdateID(r.Context(), BaseURL(r))
+		updateID, updateErr := h.currentContentDirectoryUpdateID(r.Context(), h.baseURL(r))
 		if updateErr != nil {
 			writeSOAPFault(w, 501, "Action Failed")
 			return
@@ -227,7 +227,7 @@ func (h *Handler) ContentDirectoryControl(w http.ResponseWriter, r *http.Request
 			{Name: "Id", Value: strconv.Itoa(updateID)},
 		})
 	case "Browse":
-		response, faultCode, faultDescription, browseErr := h.browseContentDirectory(r.Context(), BaseURL(r), request.Args)
+		response, faultCode, faultDescription, browseErr := h.browseContentDirectory(r.Context(), h.baseURL(r), request.Args)
 		if browseErr != nil {
 			writeSOAPFault(w, 501, "Action Failed")
 			return
@@ -889,9 +889,9 @@ func contentDirectorySCPD() scpdDocument {
 			},
 		},
 		ServiceStateTable: []scpdStateVariable{
-			{SendEvents: "yes", Name: "SearchCapabilities", DataType: "string"},
-			{SendEvents: "yes", Name: "SortCapabilities", DataType: "string"},
-			{SendEvents: "yes", Name: "SystemUpdateID", DataType: "ui4", DefaultValue: strconv.Itoa(contentDirectoryDefaultUpdateID)},
+			{SendEvents: "no", Name: "SearchCapabilities", DataType: "string"},
+			{SendEvents: "no", Name: "SortCapabilities", DataType: "string"},
+			{SendEvents: "no", Name: "SystemUpdateID", DataType: "ui4", DefaultValue: strconv.Itoa(contentDirectoryDefaultUpdateID)},
 			{SendEvents: "no", Name: "A_ARG_TYPE_ObjectID", DataType: "string"},
 			{SendEvents: "no", Name: "A_ARG_TYPE_BrowseFlag", DataType: "string", AllowedValues: []string{"BrowseMetadata", "BrowseDirectChildren"}},
 			{SendEvents: "no", Name: "A_ARG_TYPE_Filter", DataType: "string"},

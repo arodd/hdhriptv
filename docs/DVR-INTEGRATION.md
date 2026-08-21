@@ -158,9 +158,15 @@ made and the cache is updated atomically under a write lock. The cache
 has no TTL — it persists until the next explicit refresh or process
 restart.
 
+Successful `UpdateConfig()` writes clear both `cachedLineups` and
+`cachedLineupsAt` so provider/base-URL changes cannot leave stale lineup
+results visible until a manual refresh.
+
 The `GET /api/admin/dvr` response includes `cached_lineups_at` so
-consumers can assess staleness. The `GET /api/admin/dvr/lineups?refresh=1`
-endpoint forces a provider refresh.
+consumers can assess staleness, plus separate `last_sync` and
+`last_reverse_sync` summaries so forward-sync and reverse-sync outcomes do not
+overwrite each other. The `GET /api/admin/dvr/lineups?refresh=1` endpoint
+forces a provider refresh.
 
 ## Forward Sync (Push)
 
@@ -222,8 +228,10 @@ Reverse sync pulls mappings from the currently selected provider into hdhriptv. 
    - Look up the station ref from the provider's custom mapping
    - Look up the station in the lineup to get lineup channel and callsign
    - Compare against the existing local mapping
-   - If changed and not dry-run, persist via `UpsertChannelDVRMapping`
-6. Return counts: imported, unchanged, missing tuner, missing mapping, missing station ref
+   - If changed and not dry-run, stage the updated mapping in memory
+6. If not dry-run, persist the staged mapping set in one transactional
+   `ApplyChannelDVRMappings` call
+7. Return counts: imported, unchanged, missing tuner, missing mapping, missing station ref
 
 ### Lineup ID Inference
 
@@ -324,9 +332,21 @@ When updating DVR config via the admin API (`handlePutDVR`), the handler:
 
 ### Connection Test
 
-`TestConnection()` resolves a `MappingProvider` from current config and calls
-`ListDeviceChannels`. It returns reachability status, total device channel
-count, and the count filtered to the configured HDHR device ID.
+`TestConnection()` accepts a `TestRequest` with optional provider scoping. When
+no provider is requested, it defaults to the currently configured
+`ActiveProviders` set and returns one aggregated response with per-provider
+results in `providers`.
+
+Provider behavior:
+
+- `channels`: resolves a `MappingProvider`, calls `ListDeviceChannels`, and
+  returns reachability status plus `device_channel_count`,
+  `filtered_channel_count`, `hdhr_device_id`, and
+  `hdhr_device_filter_active`
+- `jellyfin`: runs a preflight check that validates base URL, API token, HDHR
+  device visibility, and tuner-host selection, then returns
+  `selected_tuner_host_id` and `tuner_host_count` without posting a reload or
+  causing other Jellyfin side effects
 
 ### Sync Warnings
 
@@ -355,12 +375,13 @@ Sync operations accumulate warnings (capped at 200 via `maxSyncWarnings`) for no
 | Refresh guide stations | Supported | N/A (no-op; refresh triggered by tuner host re-post) |
 | Custom mapping read/write | Supported | Not supported |
 | Station-ref matching | Supported | Not supported |
-| Connection test (`ListDeviceChannels`) | Supported | Not supported |
+| Connection test | Supported (`ListDeviceChannels`) | Supported (preflight only; no reload side effects) |
 | Refresh devices (scanner scan) | Supported | Not supported |
 
-Jellyfin implements only lineup-reload capabilities. Sync/reverse-sync/test
-paths resolve `MappingProvider` and therefore reject Jellyfin with
-`ErrUnsupportedProvider` before any mapping API call is attempted.
+Jellyfin implements lineup-reload capabilities plus connection-test preflight.
+Sync/reverse-sync/custom-mapping paths still resolve `MappingProvider` and
+reject Jellyfin with `ErrUnsupportedProvider` before any mapping API call is
+attempted.
 
 ## Mapping Conflict Precedence
 
@@ -441,7 +462,7 @@ When forward sync returns an error, the API returns that error response; partial
 
 | Method | Path | Handler | Description |
 |--------|------|---------|-------------|
-| GET | `/api/admin/dvr` | `handleGetDVR` | Get DVR config state (token redacted) |
+| GET | `/api/admin/dvr` | `handleGetDVR` | Get DVR config state (token redacted, including cached lineups plus forward/reverse sync summaries) |
 | PUT | `/api/admin/dvr` | `handlePutDVR` | Update DVR config with scheduler rollback |
 | POST | `/api/admin/dvr/test` | `handleTestDVR` | Test provider connectivity |
 | GET | `/api/admin/dvr/lineups` | `handleDVRLineups` | List lineups (optional `?refresh=true`) |

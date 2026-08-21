@@ -160,7 +160,7 @@ JSON
 `)
 	ffmpegPath := writeExecutable(t, tmp, "ffmpeg-fail-stderr.sh", `#!/usr/bin/env bash
 set -euo pipefail
-echo "fatal-stderr-token provider rejected stream" >&2
+echo "fatal-stderr-token provider rejected stream https://provider.example/live/stream.ts?token=secret-token" >&2
 dd if=/dev/zero bs=1024 count=256 status=none | tr '\0' 'Z' >&2
 exit 1
 `)
@@ -182,6 +182,15 @@ exit 1
 	}
 	if !strings.Contains(err.Error(), "fatal-stderr-token") {
 		t.Fatalf("Analyze() error = %q, want stderr token", err.Error())
+	}
+	if strings.Contains(err.Error(), "secret-token") {
+		t.Fatalf("Analyze() error = %q, expected token redaction", err.Error())
+	}
+	if strings.Contains(err.Error(), "https://provider.example/live/stream.ts?token=secret-token") {
+		t.Fatalf("Analyze() error = %q, expected URL redaction", err.Error())
+	}
+	if !strings.Contains(err.Error(), "https://provider.example/<redacted>") {
+		t.Fatalf("Analyze() error = %q, want redacted URL marker", err.Error())
 	}
 	if len(err.Error()) > 900 {
 		t.Fatalf("Analyze() error length = %d, want bounded message length", len(err.Error()))
@@ -242,7 +251,7 @@ JSON
 func TestAnalyzeDecodeErrorIncludesFFprobeOutputSnippet(t *testing.T) {
 	tmp := t.TempDir()
 	ffprobePath := writeExecutable(t, tmp, "ffprobe-invalid-json.sh", `#!/usr/bin/env bash
-echo "https://provider.example/tokenized/stream"
+echo "https://provider.example/tokenized/stream?token=secret-token"
 `)
 
 	a, err := NewFFmpegAnalyzer(Config{FFprobePath: ffprobePath, BitrateMode: BitrateModeMetadata})
@@ -257,8 +266,14 @@ echo "https://provider.example/tokenized/stream"
 	if !strings.Contains(err.Error(), "decode ffprobe JSON") {
 		t.Fatalf("Analyze() error = %q, want decode ffprobe JSON", err.Error())
 	}
-	if !strings.Contains(err.Error(), "https://provider.example/tokenized/stream") {
-		t.Fatalf("Analyze() error = %q, want output snippet", err.Error())
+	if strings.Contains(err.Error(), "secret-token") {
+		t.Fatalf("Analyze() error = %q, expected token redaction", err.Error())
+	}
+	if strings.Contains(err.Error(), "https://provider.example/tokenized/stream?token=secret-token") {
+		t.Fatalf("Analyze() error = %q, expected URL redaction", err.Error())
+	}
+	if !strings.Contains(err.Error(), "https://provider.example/<redacted>") {
+		t.Fatalf("Analyze() error = %q, want redacted output snippet", err.Error())
 	}
 }
 

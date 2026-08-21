@@ -258,6 +258,22 @@ func dynamicQueryUpdateUsesSourceScope(req channels.DynamicChannelQueryUpdate) b
 	return len(channels.NormalizeSourceIDs(*req.SourceIDs)) > 0
 }
 
+func validateQualityFloor(floor *channels.QualityFloor) error {
+	if floor == nil {
+		return nil
+	}
+	if floor.MinBitrateBPS != nil && *floor.MinBitrateBPS < 0 {
+		return errors.New("quality_floor.min_bitrate_bps must be zero or greater")
+	}
+	if floor.MinResolution != nil && *floor.MinResolution < 0 {
+		return errors.New("quality_floor.min_resolution must be zero or greater")
+	}
+	if floor.MinFPS != nil && *floor.MinFPS < 0 {
+		return errors.New("quality_floor.min_fps must be zero or greater")
+	}
+	return nil
+}
+
 func (h *AdminHandler) supportsSourceScopedCatalogFiltering() bool {
 	if h == nil || h.catalog == nil {
 		return false
@@ -282,6 +298,18 @@ func firstCatalogGroupName(groupNames []string) string {
 	return channels.GroupNameAlias(groupNames)
 }
 
+func (h *AdminHandler) toCatalogChannelResponse(channel channels.Channel) catalogChannelResponse {
+	var searchWarning *sqlite.CatalogSearchWarning
+	if channel.DynamicRule.Enabled || strings.TrimSpace(channel.DynamicRule.SearchQuery) != "" {
+		searchWarning = h.catalogSearchWarning(channel.DynamicRule.SearchQuery, channel.DynamicRule.SearchRegex)
+	}
+	return catalogChannelResponse{
+		Channel:       channel,
+		SearchWarning: searchWarning,
+		DynamicSync:   h.dynamicChannelSyncStatusSnapshot(channel.ChannelID),
+	}
+}
+
 func (h *AdminHandler) handleChannels(w http.ResponseWriter, r *http.Request) {
 	limit, offset, err := parsePaginationQuery(r, defaultChannelsListLimit, maxChannelsListLimit)
 	if err != nil {
@@ -294,8 +322,12 @@ func (h *AdminHandler) handleChannels(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("list channels: %v", err), http.StatusInternalServerError)
 		return
 	}
+	rows := make([]catalogChannelResponse, 0, len(items))
+	for _, item := range items {
+		rows = append(rows, h.toCatalogChannelResponse(item))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"channels": items,
+		"channels": rows,
 		"total":    total,
 		"limit":    limit,
 		"offset":   offset,
@@ -336,6 +368,7 @@ func (h *AdminHandler) handleCreateChannel(w http.ResponseWriter, r *http.Reques
 	response := catalogChannelResponse{
 		Channel:       channel,
 		SearchWarning: searchWarning,
+		DynamicSync:   h.dynamicChannelSyncStatusSnapshot(channel.ChannelID),
 	}
 	h.logAdminMutation(
 		r,
@@ -370,12 +403,17 @@ func (h *AdminHandler) handleUpdateChannel(w http.ResponseWriter, r *http.Reques
 	}
 
 	var req struct {
-		GuideName   *string                     `json:"guide_name"`
-		Enabled     *bool                       `json:"enabled"`
-		DynamicRule *channels.DynamicSourceRule `json:"dynamic_rule"`
+		GuideName    *string                     `json:"guide_name"`
+		Enabled      *bool                       `json:"enabled"`
+		DynamicRule  *channels.DynamicSourceRule `json:"dynamic_rule"`
+		QualityFloor *channels.QualityFloor      `json:"quality_floor"`
 	}
 	if err := h.decodeJSON(w, r, &req); err != nil {
 		writeJSONDecodeError(w, err)
+		return
+	}
+	if err := validateQualityFloor(req.QualityFloor); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if dynamicRuleUsesSourceScope(req.DynamicRule) && !h.supportsSourceScopedCatalogFiltering() {
@@ -387,7 +425,7 @@ func (h *AdminHandler) handleUpdateChannel(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	channel, err := h.channels.Update(r.Context(), channelID, req.GuideName, req.Enabled, req.DynamicRule)
+	channel, err := h.channels.Update(r.Context(), channelID, req.GuideName, req.Enabled, req.DynamicRule, req.QualityFloor)
 	if err != nil {
 		writeChannelsError(w, err, "update channel")
 		return
@@ -417,6 +455,7 @@ func (h *AdminHandler) handleUpdateChannel(w http.ResponseWriter, r *http.Reques
 	response := catalogChannelResponse{
 		Channel:       channel,
 		SearchWarning: searchWarning,
+		DynamicSync:   h.dynamicChannelSyncStatusSnapshot(channel.ChannelID),
 	}
 	if searchWarning != nil && searchWarning.Truncated {
 		h.logAdminMutation(
@@ -491,6 +530,7 @@ type dynamicChannelQueryResponse struct {
 	SourceIDs     []int64                      `json:"source_ids"`
 	SearchQuery   string                       `json:"search_query"`
 	SearchRegex   bool                         `json:"search_regex,omitempty"`
+	QualityFloor  *channels.QualityFloor       `json:"quality_floor,omitempty"`
 	OrderIndex    int                          `json:"order_index"`
 	BlockStart    int                          `json:"block_start"`
 	BlockEnd      int                          `json:"block_end"`
@@ -499,9 +539,10 @@ type dynamicChannelQueryResponse struct {
 	CreatedAt     int64                        `json:"created_at"`
 	UpdatedAt     int64                        `json:"updated_at"`
 	SearchWarning *sqlite.CatalogSearchWarning `json:"search_warning,omitempty"`
+	SyncStatus    *asyncWorkerStatusResponse   `json:"sync_status,omitempty"`
 }
 
-func toDynamicChannelQueryResponse(query channels.DynamicChannelQuery, searchWarning *sqlite.CatalogSearchWarning) dynamicChannelQueryResponse {
+func (h *AdminHandler) toDynamicChannelQueryResponse(query channels.DynamicChannelQuery, searchWarning *sqlite.CatalogSearchWarning) dynamicChannelQueryResponse {
 	blockStart, err := channels.DynamicGuideBlockStart(query.OrderIndex)
 	if err != nil {
 		blockStart = 0
@@ -519,6 +560,7 @@ func toDynamicChannelQueryResponse(query channels.DynamicChannelQuery, searchWar
 		SourceIDs:     query.SourceIDs,
 		SearchQuery:   query.SearchQuery,
 		SearchRegex:   query.SearchRegex,
+		QualityFloor:  query.QualityFloor,
 		OrderIndex:    query.OrderIndex,
 		BlockStart:    blockStart,
 		BlockEnd:      blockEnd,
@@ -527,6 +569,7 @@ func toDynamicChannelQueryResponse(query channels.DynamicChannelQuery, searchWar
 		CreatedAt:     query.CreatedAt,
 		UpdatedAt:     query.UpdatedAt,
 		SearchWarning: searchWarning,
+		SyncStatus:    h.dynamicBlockSyncStatusSnapshot(),
 	}
 }
 
@@ -546,14 +589,15 @@ func (h *AdminHandler) handleDynamicChannelQueries(w http.ResponseWriter, r *htt
 	out := make([]dynamicChannelQueryResponse, 0, len(queries))
 	for _, query := range queries {
 		searchWarning := h.catalogSearchWarning(query.SearchQuery, query.SearchRegex)
-		out = append(out, toDynamicChannelQueryResponse(query, searchWarning))
+		out = append(out, h.toDynamicChannelQueryResponse(query, searchWarning))
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"queries": out,
-		"total":   total,
-		"limit":   limit,
-		"offset":  offset,
+		"queries":     out,
+		"sync_status": h.dynamicBlockSyncStatusSnapshot(),
+		"total":       total,
+		"limit":       limit,
+		"offset":      offset,
 	})
 }
 
@@ -570,13 +614,17 @@ func (h *AdminHandler) handleGetDynamicChannelQuery(w http.ResponseWriter, r *ht
 		return
 	}
 	searchWarning := h.catalogSearchWarning(query.SearchQuery, query.SearchRegex)
-	writeJSON(w, http.StatusOK, toDynamicChannelQueryResponse(query, searchWarning))
+	writeJSON(w, http.StatusOK, h.toDynamicChannelQueryResponse(query, searchWarning))
 }
 
 func (h *AdminHandler) handleCreateDynamicChannelQuery(w http.ResponseWriter, r *http.Request) {
 	var req channels.DynamicChannelQueryCreate
 	if err := h.decodeJSON(w, r, &req); err != nil {
 		writeJSONDecodeError(w, err)
+		return
+	}
+	if err := validateQualityFloor(req.QualityFloor); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if dynamicQueryCreateUsesSourceScope(req) && !h.supportsSourceScopedDynamicChannelBlocks() {
@@ -618,7 +666,7 @@ func (h *AdminHandler) handleCreateDynamicChannelQuery(w http.ResponseWriter, r 
 			"search_warning", searchWarning,
 		)
 	}
-	writeJSON(w, http.StatusOK, toDynamicChannelQueryResponse(query, searchWarning))
+	writeJSON(w, http.StatusOK, h.toDynamicChannelQueryResponse(query, searchWarning))
 }
 
 func (h *AdminHandler) handleUpdateDynamicChannelQuery(w http.ResponseWriter, r *http.Request) {
@@ -631,6 +679,10 @@ func (h *AdminHandler) handleUpdateDynamicChannelQuery(w http.ResponseWriter, r 
 	var req channels.DynamicChannelQueryUpdate
 	if err := h.decodeJSON(w, r, &req); err != nil {
 		writeJSONDecodeError(w, err)
+		return
+	}
+	if err := validateQualityFloor(req.QualityFloor); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if dynamicQueryUpdateUsesSourceScope(req) && !h.supportsSourceScopedDynamicChannelBlocks() {
@@ -672,7 +724,7 @@ func (h *AdminHandler) handleUpdateDynamicChannelQuery(w http.ResponseWriter, r 
 			"search_warning", searchWarning,
 		)
 	}
-	writeJSON(w, http.StatusOK, toDynamicChannelQueryResponse(query, searchWarning))
+	writeJSON(w, http.StatusOK, h.toDynamicChannelQueryResponse(query, searchWarning))
 }
 
 func (h *AdminHandler) catalogSearchWarning(search string, searchRegex bool) *sqlite.CatalogSearchWarning {

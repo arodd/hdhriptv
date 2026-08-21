@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	playlistActiveGroupNameOrderIndex  = "idx_playlist_active_group_name_name_item"
-	playlistActiveNameOrderIndex       = "idx_playlist_active_name_item"
-	playlistSourceActiveNameOrderIndex = "idx_playlist_source_active_name_item"
+	playlistActiveGroupNameOrderIndex       = "idx_playlist_active_group_name_name_item"
+	playlistActiveNameOrderIndex            = "idx_playlist_active_name_item"
+	playlistSourceActiveNameOrderIndex      = "idx_playlist_source_active_name_item"
+	playlistActiveSourceGroupNameOrderIndex = "idx_playlist_active_source_group_name_name_item"
 )
 
 type catalogFilterQuerySpec struct {
@@ -145,6 +146,8 @@ func buildCatalogFilterQuerySpecWithSourceIDsAndLimits(sourceIDs []int64, groupN
 		spec.Args = append(spec.Args, spec.GroupNames[0])
 		if len(spec.SourceIDs) == 0 {
 			spec.OrderIndex = playlistActiveGroupNameOrderIndex
+		} else if len(spec.SourceIDs) == 1 {
+			spec.OrderIndex = playlistActiveSourceGroupNameOrderIndex
 		}
 	} else if len(spec.GroupNames) > 1 {
 		clauses = append(clauses, "group_name IN ("+inPlaceholders(len(spec.GroupNames))+")")

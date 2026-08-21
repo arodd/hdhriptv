@@ -413,7 +413,7 @@
             <div id="dynamic-source-chips" class="selected-groups"></div>
             <div class="source-picker-controls">
               <button id="dynamic-source-toggle" type="button">Select Sources</button>
-              <button id="dynamic-source-clear" type="button">All Sources</button>
+              <button id="dynamic-source-clear" type="button">Clear</button>
             </div>
             <div id="dynamic-source-dropdown" class="source-dropdown" hidden></div>
           </div>
@@ -430,6 +430,7 @@
           <button class="primary" type="submit">Create Dynamic Block</button>
           <button id="dynamic-refresh-btn" type="button">Refresh Blocks</button>
         </form>
+        <div id="dynamic-sync-state" class="channel-meta"></div>
         <div id="dynamic-queries-empty" class="empty" hidden>No dynamic channel blocks configured.</div>
         <div id="dynamic-query-list"></div>
       </div>
@@ -454,6 +455,7 @@
     const state = {
       traditionalChannels: [],
       dynamicQueries: [],
+      dynamicBlockSyncStatus: null,
       catalogGroups: [],
       dynamicCreateGroups: [],
       dynamicCreateSourceIDs: [],
@@ -461,9 +463,11 @@
       dvrMappings: {},
       defaultLineupID: "",
       lineups: [],
+      lineupReloadStatus: null,
       dvrAvailable: true,
       reorderBusy: false,
       showDVRMappings: readDVRMappingsVisibilityPreference(),
+      asyncStatusPollTimer: null,
     };
     const channelPageLimit = 200;
 
@@ -472,6 +476,7 @@
     const channelsEmptyEl = document.getElementById("channels-empty");
     const dynamicListEl = document.getElementById("dynamic-query-list");
     const dynamicEmptyEl = document.getElementById("dynamic-queries-empty");
+    const dynamicSyncStateEl = document.getElementById("dynamic-sync-state");
     const dvrStateEl = document.getElementById("dvr-state");
     const lineupOptionsEl = document.getElementById("lineup-options");
     const dynamicGroupOptionsEl = document.getElementById("dynamic-group-options");
@@ -535,7 +540,8 @@
       }
       const lineupCount = state.lineups.length;
       const defaultText = state.defaultLineupID ? `default ${state.defaultLineupID}` : "no default lineup";
-      dvrStateEl.textContent = `DVR ready: ${defaultText}, ${lineupCount} discovered lineup${lineupCount === 1 ? "" : "s"}.`;
+      const reloadSummary = formatAsyncStatusSummary(state.lineupReloadStatus, "lineup reload");
+      dvrStateEl.textContent = `DVR ready: ${defaultText}, ${lineupCount} discovered lineup${lineupCount === 1 ? "" : "s"}.${reloadSummary ? ` ${reloadSummary}.` : ""}`;
     }
 
     function renderLineupOptions() {
@@ -608,6 +614,97 @@
       return Math.floor(value);
     }
 
+    function formatUnixSeconds(ts) {
+      const value = Number(ts || 0);
+      if (!Number.isFinite(value) || value <= 0) {
+        return "";
+      }
+      return new Date(value * 1000).toLocaleString();
+    }
+
+    function hasAsyncStatus(status) {
+      return Boolean(
+        status && (
+          status.queued ||
+          status.running ||
+          String(status.last_status || "").trim() ||
+          String(status.last_error || "").trim() ||
+          Number(status.last_success_at || 0) > 0 ||
+          Number(status.last_error_at || 0) > 0 ||
+          Number(status.updated_at || 0) > 0
+        )
+      );
+    }
+
+    function isAsyncStatusActive(status) {
+      return Boolean(status && (status.queued || status.running));
+    }
+
+    function formatAsyncStatusSummary(status, label) {
+      if (!hasAsyncStatus(status)) {
+        return "";
+      }
+
+      const scope = String(label || "async work").trim() || "async work";
+      if (status.running) {
+        return `${scope} running`;
+      }
+      if (status.queued) {
+        return `${scope} queued`;
+      }
+
+      const lastStatus = String(status.last_status || "").trim();
+      const lastError = String(status.last_error || "").trim();
+      const lastSuccessAt = formatUnixSeconds(status.last_success_at);
+      const lastErrorAt = formatUnixSeconds(status.last_error_at);
+
+      if (lastStatus === "success" && lastSuccessAt) {
+        return `${scope} last succeeded ${lastSuccessAt}`;
+      }
+      if (lastStatus === "error") {
+        if (lastError && lastErrorAt) {
+          return `${scope} last failed ${lastErrorAt}: ${lastError}`;
+        }
+        if (lastError) {
+          return `${scope} last failed: ${lastError}`;
+        }
+        return `${scope} last failed`;
+      }
+      if (lastStatus === "canceled" && lastErrorAt) {
+        return `${scope} last canceled ${lastErrorAt}`;
+      }
+      if (lastStatus === "canceled") {
+        return `${scope} last canceled`;
+      }
+      return lastStatus ? `${scope} last ${lastStatus}` : "";
+    }
+
+    function anyChannelDynamicSyncActive() {
+      return state.traditionalChannels.some((channel) => isAsyncStatusActive(channel.dynamic_sync));
+    }
+
+    function syncAsyncStatusPolling() {
+      const shouldPoll = anyChannelDynamicSyncActive()
+        || isAsyncStatusActive(state.dynamicBlockSyncStatus)
+        || isAsyncStatusActive(state.lineupReloadStatus);
+
+      if (shouldPoll && !state.asyncStatusPollTimer) {
+        state.asyncStatusPollTimer = window.setInterval(() => {
+          Promise.all([
+            loadTraditionalChannels(),
+            loadDynamicQueries(),
+            loadDVRState(),
+          ]).catch(handleError);
+        }, 2000);
+        return;
+      }
+
+      if (!shouldPoll && state.asyncStatusPollTimer) {
+        window.clearInterval(state.asyncStatusPollTimer);
+        state.asyncStatusPollTimer = null;
+      }
+    }
+
     function formatChannelSourceSummary(ch) {
       const total = asNonNegativeInt(ch?.source_total);
       const enabled = Math.min(asNonNegativeInt(ch?.source_enabled), total);
@@ -617,10 +714,17 @@
     }
 
     function formatChannelDynamicRuleStatus(ch) {
-      if (ch?.dynamic_rule?.enabled) {
-        return "dynamic query enabled";
+      const base = ch?.dynamic_rule?.enabled ? "dynamic query enabled" : "dynamic query disabled";
+      const syncSummary = formatAsyncStatusSummary(ch?.dynamic_sync, "sync");
+      if (syncSummary) {
+        return `${base} | ${syncSummary}`;
       }
-      return "dynamic query disabled";
+      return base;
+    }
+
+    function renderDynamicBlockSyncState() {
+      const summary = formatAsyncStatusSummary(state.dynamicBlockSyncStatus, "dynamic block sync");
+      dynamicSyncStateEl.textContent = summary || "Dynamic block sync idle.";
     }
 
     function renderDynamicGroupOptions() {
@@ -820,29 +924,55 @@
         const instance = payload.instance || {};
         state.defaultLineupID = instance.default_lineup_id || "";
         state.lineups = payload.cached_lineups || [];
+        state.lineupReloadStatus = payload.lineup_reload_status || null;
         state.dvrAvailable = true;
         await refreshDVRLineupsIfNeeded();
       } catch (err) {
         state.dvrAvailable = false;
         state.defaultLineupID = "";
         state.lineups = [];
+        state.lineupReloadStatus = null;
       }
 
       defaultLineupEl.value = state.defaultLineupID;
       renderLineupOptions();
       updateDVRStateSummary();
       applyDVRMappingVisibility();
+      syncAsyncStatusPolling();
     }
 
     async function loadTraditionalChannels() {
       state.traditionalChannels = await loadPagedCollection("/api/channels", "channels");
       await loadDVRMappings();
       renderTraditionalChannels();
+      syncAsyncStatusPolling();
     }
 
     async function loadDynamicQueries() {
-      state.dynamicQueries = await loadPagedCollection("/api/dynamic-channels", "queries");
+      const rows = [];
+      let offset = 0;
+      let total = 0;
+      let syncStatus = null;
+
+      for (;;) {
+        const payload = await api(`/api/dynamic-channels?limit=${channelPageLimit}&offset=${offset}`);
+        if (!syncStatus && payload.sync_status) {
+          syncStatus = payload.sync_status;
+        }
+        const page = Array.isArray(payload.queries) ? payload.queries : [];
+        rows.push(...page);
+        total = Math.max(total, Number(payload.total || 0));
+        offset += page.length;
+        if (page.length === 0 || (total > 0 && rows.length >= total)) {
+          break;
+        }
+      }
+
+      state.dynamicQueries = rows;
+      state.dynamicBlockSyncStatus = syncStatus;
+      renderDynamicBlockSyncState();
       renderDynamicQueries();
+      syncAsyncStatusPolling();
     }
 
     async function loadDVRMappings() {

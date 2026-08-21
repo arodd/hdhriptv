@@ -110,6 +110,32 @@
       flex: 1;
     }
 
+    input[type="number"] {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 0.92rem;
+      color: var(--text);
+      background: #fff;
+      width: 130px;
+    }
+
+    .floor-editor {
+      display: grid;
+      gap: 6px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      background: #fafdff;
+    }
+
+    .floor-fields {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
     label {
       display: inline-flex;
       align-items: center;
@@ -295,6 +321,8 @@
       <div class="panel-body">
         <div id="status" class="status" hidden></div>
         <div id="query-meta" class="meta"></div>
+        <div id="query-sync-status" class="meta"></div>
+        <div id="lineup-reload-status" class="meta"></div>
         <form id="query-form" class="toolbar">
           <input id="query-name" type="text" placeholder="Block name (optional)">
 
@@ -313,7 +341,7 @@
             <div id="query-source-chips" class="selected-groups"></div>
             <div class="source-picker-controls">
               <button id="query-source-toggle" type="button">Select Sources</button>
-              <button id="query-source-clear" type="button">All Sources</button>
+              <button id="query-source-clear" type="button">Clear</button>
             </div>
             <div id="query-source-dropdown" class="source-dropdown" hidden></div>
           </div>
@@ -327,6 +355,23 @@
             <input id="query-enabled" type="checkbox">
             Enabled
           </label>
+
+          <div class="floor-editor">
+            <div class="group-picker-label">Quality Floor (applies to every generated channel; blank = inherit global, 0 = disable)</div>
+            <div class="floor-fields">
+              <label>Min bitrate (bps)
+                <input id="floor-bitrate" type="number" min="0" step="1" placeholder="inherit">
+              </label>
+              <label>Min resolution (px height)
+                <input id="floor-resolution" type="number" min="0" step="1" placeholder="inherit">
+              </label>
+              <label>Min fps
+                <input id="floor-fps" type="number" min="0" step="0.001" placeholder="inherit">
+              </label>
+              <button id="floor-clear" class="secondary" type="button">Clear to Inherit</button>
+            </div>
+            <div id="floor-hint" class="meta"></div>
+          </div>
           <button class="primary" type="submit">Save Block</button>
           <button id="reload-btn" type="button">Reload</button>
           <button id="delete-btn" class="danger" type="button">Delete Block</button>
@@ -360,13 +405,22 @@
       searchRegex: false,
       reorderBusy: false,
       playlistSources: [],
+      lineupReloadStatus: null,
+      dvrAvailable: true,
+      asyncStatusPollTimer: null,
     };
 
     const statusEl = document.getElementById("status");
     const queryMetaEl = document.getElementById("query-meta");
+    const querySyncStatusEl = document.getElementById("query-sync-status");
+    const lineupReloadStatusEl = document.getElementById("lineup-reload-status");
     const channelListEl = document.getElementById("channel-list");
     const channelsEmptyEl = document.getElementById("channels-empty");
     const queryNameEl = document.getElementById("query-name");
+    const floorBitrateEl = document.getElementById("floor-bitrate");
+    const floorResolutionEl = document.getElementById("floor-resolution");
+    const floorFPSEl = document.getElementById("floor-fps");
+    const floorHintEl = document.getElementById("floor-hint");
     const queryGroupInputEl = document.getElementById("query-group-input");
     const queryGroupChipsEl = document.getElementById("query-group-chips");
     const queryGroupOptionsEl = document.getElementById("query-group-options");
@@ -385,6 +439,103 @@
     function handleError(err) {
       console.error(err);
       showStatus(err.message || "request failed", true);
+    }
+
+    function formatUnixSeconds(ts) {
+      const value = Number(ts || 0);
+      if (!Number.isFinite(value) || value <= 0) {
+        return "";
+      }
+      return new Date(value * 1000).toLocaleString();
+    }
+
+    function hasAsyncStatus(status) {
+      return Boolean(
+        status && (
+          status.queued ||
+          status.running ||
+          String(status.last_status || "").trim() ||
+          String(status.last_error || "").trim() ||
+          Number(status.last_success_at || 0) > 0 ||
+          Number(status.last_error_at || 0) > 0 ||
+          Number(status.updated_at || 0) > 0
+        )
+      );
+    }
+
+    function isAsyncStatusActive(status) {
+      return Boolean(status && (status.queued || status.running));
+    }
+
+    function formatAsyncStatusSummary(status, label) {
+      if (!hasAsyncStatus(status)) {
+        return "";
+      }
+
+      const scope = String(label || "async work").trim() || "async work";
+      if (status.running) {
+        return `${scope} running`;
+      }
+      if (status.queued) {
+        return `${scope} queued`;
+      }
+
+      const lastStatus = String(status.last_status || "").trim();
+      const lastError = String(status.last_error || "").trim();
+      const lastSuccessAt = formatUnixSeconds(status.last_success_at);
+      const lastErrorAt = formatUnixSeconds(status.last_error_at);
+
+      if (lastStatus === "success" && lastSuccessAt) {
+        return `${scope} last succeeded ${lastSuccessAt}`;
+      }
+      if (lastStatus === "error") {
+        if (lastError && lastErrorAt) {
+          return `${scope} last failed ${lastErrorAt}: ${lastError}`;
+        }
+        if (lastError) {
+          return `${scope} last failed: ${lastError}`;
+        }
+        return `${scope} last failed`;
+      }
+      if (lastStatus === "canceled" && lastErrorAt) {
+        return `${scope} last canceled ${lastErrorAt}`;
+      }
+      if (lastStatus === "canceled") {
+        return `${scope} last canceled`;
+      }
+      return lastStatus ? `${scope} last ${lastStatus}` : "";
+    }
+
+    function renderQuerySyncStatus() {
+      const summary = formatAsyncStatusSummary(state.query?.sync_status, "dynamic block sync");
+      querySyncStatusEl.textContent = summary || "Dynamic block sync idle.";
+    }
+
+    function renderLineupReloadStatus() {
+      if (!state.dvrAvailable) {
+        lineupReloadStatusEl.textContent = "DVR lineup reload status unavailable in this runtime.";
+        return;
+      }
+      const summary = formatAsyncStatusSummary(state.lineupReloadStatus, "lineup reload");
+      lineupReloadStatusEl.textContent = summary || "Lineup reload idle.";
+    }
+
+    function syncAsyncStatusPolling() {
+      const shouldPoll = isAsyncStatusActive(state.query?.sync_status) || isAsyncStatusActive(state.lineupReloadStatus);
+      if (shouldPoll && !state.asyncStatusPollTimer) {
+        state.asyncStatusPollTimer = window.setInterval(() => {
+          Promise.all([
+            loadQuery(),
+            loadGeneratedChannels(),
+            loadDVRState(),
+          ]).catch(handleError);
+        }, 2000);
+        return;
+      }
+      if (!shouldPoll && state.asyncStatusPollTimer) {
+        window.clearInterval(state.asyncStatusPollTimer);
+        state.asyncStatusPollTimer = null;
+      }
     }
 
     function groupAlias(groupNames) {
@@ -581,6 +732,19 @@
 
     {{template "shared-js-load-paged-collection"}}
 
+    async function loadDVRState() {
+      try {
+        const payload = await api("/api/admin/dvr");
+        state.lineupReloadStatus = payload.lineup_reload_status || null;
+        state.dvrAvailable = true;
+      } catch (err) {
+        state.lineupReloadStatus = null;
+        state.dvrAvailable = false;
+      }
+      renderLineupReloadStatus();
+      syncAsyncStatusPolling();
+    }
+
     async function loadQuery() {
       state.query = await api(`/api/dynamic-channels/${queryID}`);
 
@@ -595,6 +759,7 @@
       state.searchRegex = Boolean(state.query.search_regex);
       querySearchRegexEl.checked = state.searchRegex;
       queryEnabledEl.checked = Boolean(state.query.enabled);
+      renderFloor(state.query.quality_floor);
 
       const truncation = Number(state.query.truncated_by || 0) > 0
         ? ` | truncated by ${state.query.truncated_by}`
@@ -616,6 +781,8 @@
         `generated ${state.query.generated_count || 0}${truncation}${warning}`,
       ].join(" | ");
       queryMetaEl.className = warningSummary ? "search-warning" : "meta";
+      renderQuerySyncStatus();
+      syncAsyncStatusPolling();
     }
 
     async function loadGeneratedChannels() {
@@ -702,11 +869,11 @@
           method: "PATCH",
           body: JSON.stringify({ channel_ids: next.map((channel) => channel.channel_id) }),
         });
-        state.channels = next;
         showStatus("Generated channel order saved");
       } finally {
         state.reorderBusy = false;
         await loadQuery();
+        await loadGeneratedChannels();
         renderGeneratedChannels();
       }
     }
@@ -740,10 +907,36 @@
       await reorderToIndex(index, target);
     }
 
+    function floorFromForm() {
+      const floor = {};
+      if (floorBitrateEl.value.trim() !== "") floor.min_bitrate_bps = Number(floorBitrateEl.value);
+      if (floorResolutionEl.value.trim() !== "") floor.min_resolution = Number(floorResolutionEl.value);
+      if (floorFPSEl.value.trim() !== "") floor.min_fps = Number(floorFPSEl.value);
+      return floor;
+    }
+
+    function renderFloor(floor) {
+      floorBitrateEl.value = floor?.min_bitrate_bps ?? "";
+      floorResolutionEl.value = floor?.min_resolution ?? "";
+      floorFPSEl.value = floor?.min_fps ?? "";
+      const parts = [];
+      if (floor?.min_bitrate_bps != null) parts.push(`bitrate ≥ ${floor.min_bitrate_bps} bps`);
+      if (floor?.min_resolution != null) parts.push(`resolution ≥ ${floor.min_resolution}p`);
+      if (floor?.min_fps != null) parts.push(`fps ≥ ${floor.min_fps}`);
+      floorHintEl.textContent = parts.length > 0 ? `Block override: ${parts.join(", ")}` : "Inheriting global quality floor";
+    }
+
     async function saveQuery(event) {
       event.preventDefault();
 
       const groupNames = normalizeGroupNameList(state.selectedGroups);
+      const qualityFloor = floorFromForm();
+      for (const value of [qualityFloor.min_bitrate_bps, qualityFloor.min_resolution, qualityFloor.min_fps]) {
+        if (value != null && (!Number.isFinite(value) || value < 0)) {
+          showStatus("Quality floor values must be zero or greater", true);
+          return;
+        }
+      }
       const patch = {
         name: queryNameEl.value.trim(),
         group_name: groupAlias(groupNames),
@@ -752,6 +945,7 @@
         search_query: querySearchEl.value.trim(),
         search_regex: Boolean(querySearchRegexEl.checked),
         enabled: Boolean(queryEnabledEl.checked),
+        quality_floor: qualityFloor,
       };
 
       const updated = await api(`/api/dynamic-channels/${queryID}`, {
@@ -783,6 +977,7 @@
       await loadPlaylistSources();
       await Promise.all([
         loadCatalogGroups(),
+        loadDVRState(),
         loadQuery(),
         loadGeneratedChannels(),
       ]);
@@ -790,6 +985,13 @@
 
     document.getElementById("query-form").addEventListener("submit", (event) => {
       saveQuery(event).catch(handleError);
+    });
+
+    document.getElementById("floor-clear").addEventListener("click", () => {
+      floorBitrateEl.value = "";
+      floorResolutionEl.value = "";
+      floorFPSEl.value = "";
+      renderFloor(null);
     });
 
     document.getElementById("reload-btn").addEventListener("click", () => {

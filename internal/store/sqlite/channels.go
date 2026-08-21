@@ -89,6 +89,9 @@ func (s *Store) CreateChannelFromItem(ctx context.Context, itemKey, guideName, c
 	`, channels.ChannelClassTraditional).Scan(&nextOrder); err != nil {
 		return channels.Channel{}, fmt.Errorf("query next channel order: %w", err)
 	}
+	if err := channels.ValidateTraditionalGuideRange(startGuideNumber, nextOrder+1); err != nil {
+		return channels.Channel{}, fmt.Errorf("validate traditional guide range: %w", err)
+	}
 
 	now := time.Now().Unix()
 	guideNumber := strconv.Itoa(startGuideNumber + nextOrder)
@@ -251,6 +254,9 @@ func (s *Store) ListChannels(ctx context.Context, enabledOnly bool) ([]channels.
 			COALESCE(pc.dynamic_source_ids_json, '[]'),
 			COALESCE(pc.dynamic_search_query, ''),
 			COALESCE(pc.dynamic_search_regex, 0),
+			pc.quality_min_bitrate_bps,
+			pc.quality_min_resolution,
+			pc.quality_min_fps,
 			COALESCE(source_summary.source_total, 0),
 			COALESCE(source_summary.source_enabled, 0),
 			COALESCE(source_summary.source_dynamic, 0),
@@ -289,6 +295,9 @@ func (s *Store) ListChannels(ctx context.Context, enabledOnly bool) ([]channels.
 			dynamicSearchRegexInt int
 			dynamicGroupNamesJSON string
 			dynamicSourceIDsJSON  string
+			minBitrateBPS         sql.NullInt64
+			minResolution         sql.NullInt64
+			minFPS                sql.NullFloat64
 		)
 		if err := rows.Scan(
 			&channel.ChannelID,
@@ -306,6 +315,9 @@ func (s *Store) ListChannels(ctx context.Context, enabledOnly bool) ([]channels.
 			&dynamicSourceIDsJSON,
 			&channel.DynamicRule.SearchQuery,
 			&dynamicSearchRegexInt,
+			&minBitrateBPS,
+			&minResolution,
+			&minFPS,
 			&channel.SourceTotal,
 			&channel.SourceEnabled,
 			&channel.SourceDynamic,
@@ -318,6 +330,7 @@ func (s *Store) ListChannels(ctx context.Context, enabledOnly bool) ([]channels.
 		channel.DynamicRule.SearchRegex = dynamicSearchRegexInt != 0
 		channel.DynamicRule.GroupName, channel.DynamicRule.GroupNames = normalizeStoredGroupNames(channel.DynamicRule.GroupName, dynamicGroupNamesJSON)
 		channel.DynamicRule.SourceIDs = normalizeStoredSourceIDs(dynamicSourceIDsJSON)
+		channel.QualityFloor = qualityFloorFromNulls(minBitrateBPS, minResolution, minFPS)
 		out = append(out, channel)
 	}
 	if err := rows.Err(); err != nil {
@@ -358,6 +371,9 @@ func (s *Store) ListChannelsPaged(ctx context.Context, enabledOnly bool, limit, 
 			COALESCE(pc.dynamic_source_ids_json, '[]'),
 			COALESCE(pc.dynamic_search_query, ''),
 			COALESCE(pc.dynamic_search_regex, 0),
+			pc.quality_min_bitrate_bps,
+			pc.quality_min_resolution,
+			pc.quality_min_fps,
 			COALESCE(source_summary.source_total, 0),
 			COALESCE(source_summary.source_enabled, 0),
 			COALESCE(source_summary.source_dynamic, 0),
@@ -396,6 +412,9 @@ func (s *Store) ListChannelsPaged(ctx context.Context, enabledOnly bool, limit, 
 		dynamicSearchRegexInt int
 		dynamicGroupNamesJSON string
 		dynamicSourceIDsJSON  string
+		minBitrateBPS         sql.NullInt64
+		minResolution         sql.NullInt64
+		minFPS                sql.NullFloat64
 	)
 	for rows.Next() {
 		if rowCount >= len(out) {
@@ -418,6 +437,9 @@ func (s *Store) ListChannelsPaged(ctx context.Context, enabledOnly bool, limit, 
 			&dynamicSourceIDsJSON,
 			&channel.DynamicRule.SearchQuery,
 			&dynamicSearchRegexInt,
+			&minBitrateBPS,
+			&minResolution,
+			&minFPS,
 			&channel.SourceTotal,
 			&channel.SourceEnabled,
 			&channel.SourceDynamic,
@@ -430,6 +452,7 @@ func (s *Store) ListChannelsPaged(ctx context.Context, enabledOnly bool, limit, 
 		channel.DynamicRule.SearchRegex = dynamicSearchRegexInt != 0
 		channel.DynamicRule.GroupName, channel.DynamicRule.GroupNames = normalizeStoredGroupNames(channel.DynamicRule.GroupName, dynamicGroupNamesJSON)
 		channel.DynamicRule.SourceIDs = normalizeStoredSourceIDs(dynamicSourceIDsJSON)
+		channel.QualityFloor = qualityFloorFromNulls(minBitrateBPS, minResolution, minFPS)
 		rowCount++
 	}
 	if err := rows.Err(); err != nil {
@@ -550,7 +573,7 @@ func (s *Store) ReorderChannels(ctx context.Context, channelIDs []int64, startGu
 	return nil
 }
 
-func (s *Store) UpdateChannel(ctx context.Context, channelID int64, guideName *string, enabled *bool, dynamicRule *channels.DynamicSourceRule) (channels.Channel, error) {
+func (s *Store) UpdateChannel(ctx context.Context, channelID int64, guideName *string, enabled *bool, dynamicRule *channels.DynamicSourceRule, qualityFloor *channels.QualityFloor) (channels.Channel, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return channels.Channel{}, fmt.Errorf("begin tx: %w", err)
@@ -610,6 +633,24 @@ func (s *Store) UpdateChannel(ctx context.Context, channelID int64, guideName *s
 		}
 	}
 
+	if qualityFloor != nil {
+		minBitrateBPS, minResolution, minFPS := qualityFloorNulls(qualityFloor)
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE published_channels
+			 SET quality_min_bitrate_bps = ?, quality_min_resolution = ?, quality_min_fps = ?, updated_at = ?
+			 WHERE channel_id = ?`,
+			minBitrateBPS,
+			minResolution,
+			minFPS,
+			time.Now().Unix(),
+			channelID,
+		); err != nil {
+			return channels.Channel{}, fmt.Errorf("update channel quality floor: %w", err)
+		}
+		channel.QualityFloor = qualityFloor
+	}
+
 	if err := tx.Commit(); err != nil {
 		return channels.Channel{}, fmt.Errorf("commit update channel: %w", err)
 	}
@@ -624,6 +665,9 @@ func (s *Store) GetChannelByGuideNumber(ctx context.Context, guideNumber string)
 		dynamicSearchRegexInt int
 		dynamicGroupNamesJSON string
 		dynamicSourceIDsJSON  string
+		minBitrateBPS         sql.NullInt64
+		minResolution         sql.NullInt64
+		minFPS                sql.NullFloat64
 	)
 	err := s.db.QueryRowContext(
 		ctx,
@@ -643,6 +687,9 @@ func (s *Store) GetChannelByGuideNumber(ctx context.Context, guideNumber string)
 			COALESCE(dynamic_source_ids_json, '[]'),
 			COALESCE(dynamic_search_query, ''),
 			COALESCE(dynamic_search_regex, 0),
+			quality_min_bitrate_bps,
+			quality_min_resolution,
+			quality_min_fps,
 			COALESCE((
 				SELECT COUNT(*)
 				FROM channel_sources cs
@@ -685,6 +732,9 @@ func (s *Store) GetChannelByGuideNumber(ctx context.Context, guideNumber string)
 		&dynamicSourceIDsJSON,
 		&channel.DynamicRule.SearchQuery,
 		&dynamicSearchRegexInt,
+		&minBitrateBPS,
+		&minResolution,
+		&minFPS,
 		&channel.SourceTotal,
 		&channel.SourceEnabled,
 		&channel.SourceDynamic,
@@ -701,6 +751,7 @@ func (s *Store) GetChannelByGuideNumber(ctx context.Context, guideNumber string)
 	channel.DynamicRule.SearchRegex = dynamicSearchRegexInt != 0
 	channel.DynamicRule.GroupName, channel.DynamicRule.GroupNames = normalizeStoredGroupNames(channel.DynamicRule.GroupName, dynamicGroupNamesJSON)
 	channel.DynamicRule.SourceIDs = normalizeStoredSourceIDs(dynamicSourceIDsJSON)
+	channel.QualityFloor = qualityFloorFromNulls(minBitrateBPS, minResolution, minFPS)
 	return channel, nil
 }
 
@@ -2832,6 +2883,49 @@ func boolToInt(v bool) int {
 		return 1
 	}
 	return 0
+}
+
+func qualityFloorFromNulls(
+	minBitrateBPS sql.NullInt64,
+	minResolution sql.NullInt64,
+	minFPS sql.NullFloat64,
+) *channels.QualityFloor {
+	if !minBitrateBPS.Valid && !minResolution.Valid && !minFPS.Valid {
+		return nil
+	}
+	floor := &channels.QualityFloor{}
+	if minBitrateBPS.Valid {
+		v := minBitrateBPS.Int64
+		floor.MinBitrateBPS = &v
+	}
+	if minResolution.Valid {
+		v := int(minResolution.Int64)
+		floor.MinResolution = &v
+	}
+	if minFPS.Valid {
+		v := minFPS.Float64
+		floor.MinFPS = &v
+	}
+	return floor
+}
+
+func qualityFloorNulls(floor *channels.QualityFloor) (sql.NullInt64, sql.NullInt64, sql.NullFloat64) {
+	var minBitrateBPS sql.NullInt64
+	var minResolution sql.NullInt64
+	var minFPS sql.NullFloat64
+	if floor == nil {
+		return minBitrateBPS, minResolution, minFPS
+	}
+	if floor.MinBitrateBPS != nil && *floor.MinBitrateBPS >= 0 {
+		minBitrateBPS = sql.NullInt64{Int64: *floor.MinBitrateBPS, Valid: true}
+	}
+	if floor.MinResolution != nil && *floor.MinResolution >= 0 {
+		minResolution = sql.NullInt64{Int64: int64(*floor.MinResolution), Valid: true}
+	}
+	if floor.MinFPS != nil && *floor.MinFPS >= 0 {
+		minFPS = sql.NullFloat64{Float64: *floor.MinFPS, Valid: true}
+	}
+	return minBitrateBPS, minResolution, minFPS
 }
 
 func extractTVGNameFromAttrsRaw(attrsRaw string) string {

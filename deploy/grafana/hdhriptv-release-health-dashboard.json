@@ -278,7 +278,7 @@
       },
       "targets": [
         {
-          "expr": "job_scheduler_freshness_seconds{job=\"hdhriptv\",instance=~\"$instance\",job_name=\"playlist_sync\"}",
+          "expr": "clamp_min(time() - job_scheduler_last_success_timestamp_seconds{job=\"hdhriptv\",instance=~\"$instance\",job_name=\"playlist_sync\"}, 0) and on(job_name, instance) (job_scheduler_last_success_timestamp_seconds{job=\"hdhriptv\",instance=~\"$instance\",job_name=\"playlist_sync\"} > 0)",
           "instant": true,
           "refId": "A"
         }
@@ -759,6 +759,361 @@
         "sortOrder": "Descending",
         "wrapLogMessage": true
       }
+    },
+    {
+      "id": 15,
+      "title": "First Early Hard-Recovery Ratio (30m)",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${PROM_DS}"
+      },
+      "description": "First-minute hard recoveries divided by successful initial admissions. Alert only when at least 10 initial admissions occurred in the window.",
+      "gridPos": {
+        "h": 7,
+        "w": 6,
+        "x": 0,
+        "y": 39
+      },
+      "targets": [
+        {
+          "expr": "100 * sum(rate(stream_hard_recoveries_total{job=\"hdhriptv\",instance=~\"$instance\",phase=\"early\"}[30m])) / clamp_min(sum(rate(stream_startup_admission_total{job=\"hdhriptv\",instance=~\"$instance\",phase=\"initial\",outcome=\"success\"}[30m])), 0.000000001)",
+          "instant": true,
+          "legendFormat": "early hard recovery",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 5
+              },
+              {
+                "color": "red",
+                "value": 10
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      }
+    },
+    {
+      "id": 16,
+      "title": "Soft Gaps by Outcome",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${PROM_DS}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 9,
+        "x": 6,
+        "y": 39
+      },
+      "targets": [
+        {
+          "expr": "sum by (outcome) (rate(stream_soft_gaps_total{job=\"hdhriptv\",instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 17,
+      "title": "Source Probation Outcomes",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${PROM_DS}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 9,
+        "x": 15,
+        "y": 39
+      },
+      "targets": [
+        {
+          "expr": "sum by (outcome) (rate(stream_source_probation_total{job=\"hdhriptv\",instance=~\"$instance\"}[30m]))",
+          "legendFormat": "{{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "title": "Live and Source Gap Quantiles",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${PROM_DS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 46
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(stream_soft_gap_seconds_bucket{job=\"hdhriptv\",instance=~\"$instance\"}[30m])))",
+          "legendFormat": "live soft-gap p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(stream_soft_gap_seconds_bucket{job=\"hdhriptv\",instance=~\"$instance\"}[30m])))",
+          "legendFormat": "live soft-gap p95",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(stream_soft_gap_seconds_bucket{job=\"hdhriptv\",instance=~\"$instance\"}[30m])))",
+          "legendFormat": "live soft-gap p99",
+          "refId": "C"
+        },
+    {
+      "expr": "histogram_quantile(0.50, sum by (le) (rate(stream_source_read_pause_seconds_bucket{job=\"hdhriptv\",instance=~\"$instance\"}[30m])))",
+      "legendFormat": "source read-pause p50",
+      "refId": "D"
+    },
+    {
+      "expr": "histogram_quantile(0.95, sum by (le) (rate(stream_source_read_pause_seconds_bucket{job=\"hdhriptv\",instance=~\"$instance\"}[30m])))",
+      "legendFormat": "source read-pause p95",
+      "refId": "E"
+    },
+    {
+      "expr": "histogram_quantile(0.99, sum by (le) (rate(stream_source_read_pause_seconds_bucket{job=\"hdhriptv\",instance=~\"$instance\"}[30m])))",
+      "legendFormat": "source read-pause p99",
+      "refId": "F"
+    }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "title": "Startup Admission Latency by Phase",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${PROM_DS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 46
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, phase) (rate(stream_startup_admission_seconds_bucket{job=\"hdhriptv\",instance=~\"$instance\"}[30m])))",
+          "legendFormat": "{{phase}} p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, phase) (rate(stream_startup_admission_seconds_bucket{job=\"hdhriptv\",instance=~\"$instance\"}[30m])))",
+          "legendFormat": "{{phase}} p95",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, phase) (rate(stream_startup_admission_seconds_bucket{job=\"hdhriptv\",instance=~\"$instance\"}[30m])))",
+          "legendFormat": "{{phase}} p99",
+          "refId": "C"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "title": "Profile Probe Results",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${PROM_DS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 54
+      },
+      "targets": [
+        {
+          "expr": "sum by (result) (rate(stream_profile_probe_total{job=\"hdhriptv\",instance=~\"$instance\"}[30m]))",
+          "legendFormat": "{{result}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 21,
+      "title": "Subscriber Disconnects by Recovery Phase",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${PROM_DS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 54
+      },
+      "targets": [
+        {
+          "expr": "sum by (phase, reason) (rate(stream_subscriber_disconnects_total{job=\"hdhriptv\",instance=~\"$instance\"}[30m]))",
+          "legendFormat": "{{phase}} / {{reason}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 22,
+      "title": "Startup Admission Outcomes and Random Access",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${PROM_DS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 62
+      },
+      "targets": [
+        {
+          "expr": "sum by (phase, random_access, outcome) (rate(stream_startup_admission_total{job=\"hdhriptv\",instance=~\"$instance\"}[30m]))",
+          "legendFormat": "{{phase}} / random_access={{random_access}} / {{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
     }
   ],
   "refresh": "30s",
@@ -847,6 +1202,6 @@
   "timezone": "",
   "title": "HDHR IPTV - Release Health",
   "uid": "hdhriptv-release-health",
-  "version": 1,
+  "version": 2,
   "weekStart": ""
 }

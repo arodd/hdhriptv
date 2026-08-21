@@ -42,7 +42,7 @@ var (
 	}, []string{"job_name"})
 	jobSchedulerFreshnessMetric = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "job_scheduler_freshness_seconds",
-		Help: "Seconds since the last successful schedule-triggered run.",
+		Help: "Deprecated snapshot of seconds since the last successful schedule-triggered run as observed by the scheduler callback path.",
 	}, []string{"job_name"})
 )
 
@@ -272,9 +272,32 @@ func (c *ScheduledJobCallback) observeFreshness(ctx context.Context, now time.Ti
 	jobSchedulerFreshnessMetric.WithLabelValues(c.jobName).Set(age.Seconds())
 }
 
+func observeScheduledRunSuccess(jobName string, finishedAt time.Time) {
+	jobName = strings.TrimSpace(jobName)
+	if jobName == "" {
+		return
+	}
+	if finishedAt.IsZero() {
+		finishedAt = time.Now().UTC()
+	}
+	finishedAt = finishedAt.UTC()
+	jobSchedulerLastSuccessMetric.WithLabelValues(jobName).Set(float64(finishedAt.Unix()))
+	jobSchedulerFreshnessMetric.WithLabelValues(jobName).Set(0)
+}
+
 func (c *ScheduledJobCallback) latestScheduledSuccessTimestamp(ctx context.Context) (int64, error) {
 	if c == nil || c.store == nil {
 		return 0, nil
+	}
+
+	if tracker, ok := c.store.(ScheduledSuccessStore); ok {
+		lastSuccess, err := tracker.LatestScheduledSuccess(ctx, c.jobName)
+		if err != nil {
+			return 0, err
+		}
+		if lastSuccess > 0 {
+			return lastSuccess, nil
+		}
 	}
 
 	limit := c.freshnessLimit
@@ -283,8 +306,10 @@ func (c *ScheduledJobCallback) latestScheduledSuccessTimestamp(ctx context.Conte
 	}
 
 	offset := 0
-	for {
-		runs, err := c.store.ListRuns(ctx, c.jobName, limit, offset)
+	remaining := limit
+	for remaining > 0 {
+		pageSize := remaining
+		runs, err := c.store.ListRuns(ctx, c.jobName, pageSize, offset)
 		if err != nil {
 			return 0, err
 		}
@@ -297,13 +322,18 @@ func (c *ScheduledJobCallback) latestScheduledSuccessTimestamp(ctx context.Conte
 			}
 			// ListRuns returns newest-first; the first matching success is the
 			// most recent successful schedule-triggered run.
+			if tracker, ok := c.store.(ScheduledSuccessStore); ok {
+				_ = tracker.RecordScheduledSuccess(context.Background(), c.jobName, run.FinishedAt)
+			}
 			return run.FinishedAt, nil
 		}
-		if len(runs) < limit {
+		if len(runs) < pageSize {
 			return 0, nil
 		}
 		offset += len(runs)
+		remaining -= len(runs)
 	}
+	return 0, nil
 }
 
 func (c *ScheduledJobCallback) enqueueDeferred(now time.Time) (bool, time.Time, time.Duration) {

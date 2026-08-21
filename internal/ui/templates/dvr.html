@@ -429,6 +429,21 @@
         </div>
       </div>
     </section>
+
+    <section class="panel">
+      <h2>Reverse Sync Results</h2>
+      <div class="panel-body">
+        <div id="reverse-summary-empty" class="muted">No reverse-sync runs yet.</div>
+        <div id="reverse-summary" hidden>
+          <div class="kv-list" id="reverse-summary-kv"></div>
+        </div>
+
+        <div class="field">
+          <label>Warnings</label>
+          <pre id="reverse-warnings">[]</pre>
+        </div>
+      </div>
+    </section>
   </main>
 
   <script>
@@ -438,6 +453,8 @@
       cachedLineupsAt: 0,
       lastSync: null,
       latestSyncResult: null,
+      lastReverseSync: null,
+      latestReverseSyncResult: null,
     };
 
     const statusEl = document.getElementById("status");
@@ -467,6 +484,10 @@
     const summaryLineupsEl = document.getElementById("summary-lineups");
     const warningsEl = document.getElementById("warnings");
     const patchPreviewEl = document.getElementById("patch-preview");
+    const reverseSummaryEmptyEl = document.getElementById("reverse-summary-empty");
+    const reverseSummaryWrapEl = document.getElementById("reverse-summary");
+    const reverseSummaryKVEl = document.getElementById("reverse-summary-kv");
+    const reverseWarningsEl = document.getElementById("reverse-warnings");
 
     {{template "shared-js-show-status"}}
     {{template "shared-js-api"}}
@@ -627,6 +648,54 @@
       patchPreviewEl.textContent = JSON.stringify(summary.patch_preview || {}, null, 2);
     }
 
+    function renderReverseSyncSummary(result) {
+      const summary = result || state.lastReverseSync || null;
+      if (!summary) {
+        reverseSummaryEmptyEl.hidden = false;
+        reverseSummaryWrapEl.hidden = true;
+        reverseWarningsEl.textContent = "[]";
+        return;
+      }
+
+      reverseSummaryEmptyEl.hidden = true;
+      reverseSummaryWrapEl.hidden = false;
+
+      const kvs = [
+        ["Provider", summary.provider || "-"],
+        ["Dry Run", summary.dry_run ? "yes" : "no"],
+        ["Lineup", summary.lineup_id || "-"],
+        ["Started", toLocalTime(summary.started_at)],
+        ["Finished", toLocalTime(summary.finished_at)],
+        ["Duration", `${summary.duration_ms || 0} ms`],
+        ["Candidates", `${summary.candidate_count || 0}`],
+        ["Imported", `${summary.imported_count || 0}`],
+        ["Unchanged", `${summary.unchanged_count || 0}`],
+        ["Missing Tuners", `${summary.missing_tuner_count || 0}`],
+        ["Missing Mappings", `${summary.missing_mapping_count || 0}`],
+        ["Missing Station Refs", `${summary.missing_station_ref_count || 0}`],
+        ["Warnings", `${(summary.warnings || []).length}`],
+      ];
+
+      reverseSummaryKVEl.innerHTML = "";
+      for (const [key, value] of kvs) {
+        const box = document.createElement("div");
+        box.className = "kv";
+
+        const k = document.createElement("div");
+        k.className = "k";
+        k.textContent = key;
+
+        const v = document.createElement("div");
+        v.className = "v";
+        v.textContent = value;
+
+        box.append(k, v);
+        reverseSummaryKVEl.appendChild(box);
+      }
+
+      reverseWarningsEl.textContent = JSON.stringify(summary.warnings || [], null, 2);
+    }
+
     function collectConfigPayload() {
       const manualLineup = defaultLineupInputEl.value.trim();
       const selectedLineup = lineupSelectEl.value.trim();
@@ -675,14 +744,19 @@
       state.lineups = payload.cached_lineups || [];
       state.cachedLineupsAt = payload.cached_lineups_at || 0;
       state.lastSync = payload.last_sync || null;
+      state.lastReverseSync = payload.last_reverse_sync || null;
 
       await refreshLineupsIfNeeded();
 
-      hdhrDeviceEl.value = (state.lastSync && state.lastSync.hdhr_device_id) || "(not reported yet)";
+      hdhrDeviceEl.value =
+        (state.lastSync && state.lastSync.hdhr_device_id) ||
+        (state.lastReverseSync && state.lastReverseSync.hdhr_device_id) ||
+        "(not reported yet)";
 
       syncFormFromState();
       renderLineupsMeta();
       renderSyncSummary(state.latestSyncResult || state.lastSync);
+      renderReverseSyncSummary(state.latestReverseSyncResult || state.lastReverseSync);
     }
 
     async function saveConfig() {
@@ -698,21 +772,43 @@
       });
 
       state.config = updated.instance || null;
-      state.lineups = updated.cached_lineups || state.lineups;
-      state.cachedLineupsAt = updated.cached_lineups_at || state.cachedLineupsAt;
+      state.cachedLineupsAt = updated.cached_lineups_at || 0;
+      if (Array.isArray(updated.cached_lineups)) {
+        state.lineups = updated.cached_lineups;
+      } else if (!state.cachedLineupsAt) {
+        state.lineups = [];
+      }
       state.lastSync = updated.last_sync || state.lastSync;
+      state.lastReverseSync = updated.last_reverse_sync || state.lastReverseSync;
 
       syncFormFromState();
       renderLineupsMeta();
+      renderReverseSyncSummary(state.latestReverseSyncResult || state.lastReverseSync);
       showStatus("DVR configuration saved", "ok");
     }
 
     async function testConnection() {
       const result = await api("/api/admin/dvr/test", { method: "POST" });
+      const providerResults = Array.isArray(result.providers) && result.providers.length
+        ? result.providers
+        : [result];
+      const summary = providerResults.map((providerResult) => {
+        const parts = [
+          `${providerResult.provider}: ${providerResult.reachable ? "ok" : "failed"}`,
+        ];
+        if ((providerResult.device_channel_count || providerResult.filtered_channel_count) || providerResult.provider === "channels") {
+          parts.push(`channels=${providerResult.device_channel_count || 0}`);
+          parts.push(`filtered=${providerResult.filtered_channel_count || 0}`);
+        }
+        if (providerResult.selected_tuner_host_id) {
+          parts.push(`tuner_host=${providerResult.selected_tuner_host_id}`);
+        }
+        return parts.join(" ");
+      }).join(" | ");
 
       hdhrDeviceEl.value = result.hdhr_device_id || hdhrDeviceEl.value;
       testResultEl.hidden = false;
-      testResultEl.textContent = `Reachable=${result.reachable ? "yes" : "no"} | Device channels=${result.device_channel_count} | Filtered channels=${result.filtered_channel_count} | Provider=${result.provider}`;
+      testResultEl.textContent = summary;
       showStatus("DVR connection test succeeded", "ok");
     }
 
@@ -749,6 +845,10 @@
         method: "POST",
         body: JSON.stringify({ lineup_id: lineupID }),
       });
+      state.latestReverseSyncResult = result;
+      state.lastReverseSync = result;
+      hdhrDeviceEl.value = result.hdhr_device_id || hdhrDeviceEl.value;
+      renderReverseSyncSummary(result);
       const lineupText = result.lineup_id || lineupID || "(unknown)";
       showStatus(
         `Reverse sync complete (${lineupText}): imported ${result.imported_count || 0}, unchanged ${result.unchanged_count || 0}`,

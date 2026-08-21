@@ -289,6 +289,51 @@ func TestLocalHostForRemoteResolverFailurePrefersNonLoopbackFallback(t *testing.
 	}
 }
 
+func TestLocalHostForRemotePreservesExplicitAdvertisedHTTPHost(t *testing.T) {
+	t.Parallel()
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		DeviceID:   "1234ABCD",
+		TunerCount: 2,
+		HTTPAddr:   "192.0.2.44:5004",
+	})
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+	defer srv.Close()
+
+	srv.localAddrResolver = func(*net.UDPAddr) (*net.UDPAddr, error) {
+		return &net.UDPAddr{IP: net.ParseIP("198.51.100.99")}, nil
+	}
+
+	host := srv.localHostForRemote(&net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 65001})
+	if host != "192.0.2.44" {
+		t.Fatalf("localHostForRemote() = %q, want 192.0.2.44", host)
+	}
+}
+
+func TestBaseURLForRemotePrefersExplicitLegacyAdvertisedHostAndPort(t *testing.T) {
+	t.Parallel()
+
+	srv, err := NewServer(Config{
+		ListenAddr:     "127.0.0.1:0",
+		DeviceID:       "1234ABCD",
+		TunerCount:     2,
+		HTTPAddr:       "127.0.0.1:5004",
+		LegacyHTTPAddr: "hdhr.example:80",
+	})
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+	defer srv.Close()
+
+	got := srv.baseURLForRemote(&net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 65001})
+	if got != "http://hdhr.example:80" {
+		t.Fatalf("baseURLForRemote() = %q, want http://hdhr.example:80", got)
+	}
+}
+
 func TestLocalHostForRemoteCachePreservesPerRemoteResolution(t *testing.T) {
 	t.Parallel()
 

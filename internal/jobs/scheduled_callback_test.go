@@ -252,6 +252,90 @@ func TestScheduledJobCallbackObservesScheduledFreshness(t *testing.T) {
 	}
 }
 
+func TestScheduledRunSuccessUpdatesLastSuccessMetricImmediately(t *testing.T) {
+	store := newMemoryStore()
+	runner, err := NewRunner(store)
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+
+	runID, err := runner.Start(context.Background(), JobPlaylistSync, TriggerSchedule, func(context.Context, *RunContext) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	run := waitForRunDone(t, runner, runID)
+	if run.Status != StatusSuccess {
+		t.Fatalf("run status = %q, want %q", run.Status, StatusSuccess)
+	}
+
+	if got := int64(testutil.ToFloat64(jobSchedulerLastSuccessMetric.WithLabelValues(JobPlaylistSync))); got != run.FinishedAt {
+		t.Fatalf("last_success metric = %d, want %d", got, run.FinishedAt)
+	}
+	if got := testutil.ToFloat64(jobSchedulerFreshnessMetric.WithLabelValues(JobPlaylistSync)); got != 0 {
+		t.Fatalf("freshness metric = %.6f, want 0 immediately after success", got)
+	}
+}
+
+func TestDeferredScheduledRunSuccessUpdatesLastSuccessMetricImmediately(t *testing.T) {
+	store := newMemoryStore()
+	runner, err := NewRunner(store)
+	if err != nil {
+		t.Fatalf("NewRunner() error = %v", err)
+	}
+
+	blockFirstRun := make(chan struct{})
+	var invocationCount atomic.Int32
+	jobFn := func(ctx context.Context, _ *RunContext) error {
+		runNumber := invocationCount.Add(1)
+		if runNumber == 1 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-blockFirstRun:
+			}
+		}
+		return nil
+	}
+
+	firstRunID, err := runner.Start(context.Background(), JobPlaylistSync, TriggerManual, jobFn)
+	if err != nil {
+		t.Fatalf("Start(first run) error = %v", err)
+	}
+
+	callback, err := NewScheduledJobCallback(
+		runner,
+		store,
+		slog.Default(),
+		JobPlaylistSync,
+		jobFn,
+		ScheduledCatchUpOptions{
+			InitialBackoff: 20 * time.Millisecond,
+			MaxBackoff:     80 * time.Millisecond,
+			FreshnessLimit: 16,
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewScheduledJobCallback() error = %v", err)
+	}
+
+	if err := callback.Callback(context.Background(), JobPlaylistSync); err != nil {
+		t.Fatalf("Callback() error = %v", err)
+	}
+
+	close(blockFirstRun)
+	_ = waitForRunDone(t, runner, firstRunID)
+	scheduledRun := waitForFinishedScheduledRun(t, runner, JobPlaylistSync, 2*time.Second)
+	if scheduledRun.Status != StatusSuccess {
+		t.Fatalf("scheduled run status = %q, want %q", scheduledRun.Status, StatusSuccess)
+	}
+
+	if got := int64(testutil.ToFloat64(jobSchedulerLastSuccessMetric.WithLabelValues(JobPlaylistSync))); got != scheduledRun.FinishedAt {
+		t.Fatalf("last_success metric = %d, want %d", got, scheduledRun.FinishedAt)
+	}
+}
+
 func TestScheduledJobCallbackFreshnessUsesDurableLastSuccessHistory(t *testing.T) {
 	store := newMemoryStore()
 	runner, err := NewRunner(store)

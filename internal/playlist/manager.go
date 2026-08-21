@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -12,16 +13,36 @@ import (
 	"github.com/arodd/hdhriptv/internal/m3u"
 )
 
+const (
+	// DefaultMaxResponseBytes bounds one remote playlist response. Parsed items
+	// can require more memory than their wire representation, so callers should
+	// also keep source refresh concurrency bounded.
+	DefaultMaxResponseBytes int64 = 64 << 20
+	// MaxResponseBytes leaves one byte of headroom for LimitedReader's
+	// limit+1 oversize sentinel without overflowing int64.
+	MaxResponseBytes int64 = math.MaxInt64 - 1
+)
+
 // Manager fetches and parses remote playlists.
 type Manager struct {
-	client *http.Client
+	client           *http.Client
+	maxResponseBytes int64
 }
 
-func NewManager(client *http.Client) *Manager {
+// NewManager builds a playlist manager with an explicit per-response wire
+// limit. The limit is required so wiring omissions and invalid values fail at
+// startup instead of silently falling back to a different memory envelope.
+func NewManager(client *http.Client, maxResponseBytes int64) (*Manager, error) {
+	if maxResponseBytes <= 0 || maxResponseBytes > MaxResponseBytes {
+		return nil, fmt.Errorf(
+			"playlist maximum response bytes must be between 1 and %d",
+			MaxResponseBytes,
+		)
+	}
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &Manager{client: client}
+	return &Manager{client: client, maxResponseBytes: maxResponseBytes}, nil
 }
 
 func (m *Manager) FetchAndParse(ctx context.Context, playlistURL string) ([]Item, error) {
@@ -61,9 +82,20 @@ func (m *Manager) FetchAndParseEach(ctx context.Context, playlistURL string, onI
 		return 0, fmt.Errorf("fetch playlist: status %d", resp.StatusCode)
 	}
 
-	count, err := m.ParseEach(resp.Body, onItem)
-	if err != nil {
-		return 0, fmt.Errorf("parse playlist: %w", err)
+	limitedBody := &io.LimitedReader{
+		R: resp.Body,
+		N: m.maxResponseBytes + 1,
+	}
+	count, parseErr := m.ParseEach(limitedBody, onItem)
+	if limitedBody.N == 0 {
+		return 0, fmt.Errorf(
+			"%w: maximum is %d bytes",
+			ErrPlaylistResponseTooLarge,
+			m.maxResponseBytes,
+		)
+	}
+	if parseErr != nil {
+		return 0, fmt.Errorf("parse playlist: %w", parseErr)
 	}
 
 	return count, nil

@@ -71,6 +71,15 @@ func TestSCPDEndpointsExposeExpectedActions(t *testing.T) {
 			t.Fatalf("content directory scpd missing %s action: %s", actionName, contentRes.Body.String())
 		}
 	}
+	for _, stateVariableName := range []string{"SearchCapabilities", "SortCapabilities", "SystemUpdateID"} {
+		stateVariable, ok := scpdStateVariableByName(contentSCPD, stateVariableName)
+		if !ok {
+			t.Fatalf("content directory scpd missing state variable %q", stateVariableName)
+		}
+		if stateVariable.SendEvents != "no" {
+			t.Fatalf("state variable %q sendEvents = %q, want no", stateVariableName, stateVariable.SendEvents)
+		}
+	}
 }
 
 func TestConnectionManagerControlGetProtocolInfo(t *testing.T) {
@@ -229,6 +238,52 @@ func TestContentDirectoryControlGetSystemUpdateID(t *testing.T) {
 	}
 	if !strings.Contains(res.Body.String(), "<Id>1</Id>") {
 		t.Fatalf("response missing system update id: %s", res.Body.String())
+	}
+}
+
+func TestContentDirectoryControlCapabilitiesReturnEmptyStrings(t *testing.T) {
+	h := NewHandler(Config{
+		FriendlyName: "HDHR IPTV",
+		DeviceID:     "1234ABCD",
+		DeviceAuth:   "token",
+		TunerCount:   2,
+	}, fakeChannelsProvider{})
+
+	for _, tc := range []struct {
+		name        string
+		action      string
+		responseTag string
+	}{
+		{
+			name:        "search capabilities",
+			action:      "GetSearchCapabilities",
+			responseTag: "SearchCaps",
+		},
+		{
+			name:        "sort capabilities",
+			action:      "GetSortCapabilities",
+			responseTag: "SortCaps",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqBody := `<?xml version="1.0" encoding="utf-8"?>` +
+				`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">` +
+				`<s:Body><u:` + tc.action + ` xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"></u:` + tc.action + `></s:Body>` +
+				`</s:Envelope>`
+			req := httptest.NewRequest(http.MethodPost, "http://example.local"+UPnPContentDirectoryControlPath, strings.NewReader(reqBody))
+			req.Header.Set("SOAPACTION", `"urn:schemas-upnp-org:service:ContentDirectory:1#`+tc.action+`"`)
+			res := httptest.NewRecorder()
+
+			h.ContentDirectoryControl(res, req)
+
+			if res.Code != http.StatusOK {
+				t.Fatalf("status code = %d, want %d", res.Code, http.StatusOK)
+			}
+			want := "<" + tc.responseTag + "></" + tc.responseTag + ">"
+			if !strings.Contains(res.Body.String(), want) {
+				t.Fatalf("response missing empty %s element: %s", tc.responseTag, res.Body.String())
+			}
+		})
 	}
 }
 
@@ -1114,4 +1169,13 @@ func scpdHasAction(doc scpdDocument, actionName string) bool {
 		}
 	}
 	return false
+}
+
+func scpdStateVariableByName(doc scpdDocument, stateVariableName string) (scpdStateVariable, bool) {
+	for _, stateVariable := range doc.ServiceStateTable {
+		if stateVariable.Name == stateVariableName {
+			return stateVariable, true
+		}
+	}
+	return scpdStateVariable{}, false
 }

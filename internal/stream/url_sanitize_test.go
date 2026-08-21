@@ -121,6 +121,7 @@ exit 2
 		},
 		sourceID:               123,
 		sourceStreamURL:        rawURL,
+		sourceProbationOutcome: "graduated",
 		profileProbeGeneration: 1,
 	}
 
@@ -129,7 +130,8 @@ exit 2
 	session.runStreamProfileProbe(probeCtx, nil, 1, 123, rawURL, 0)
 
 	text := logs.String()
-	if !strings.Contains(text, "shared session stream profile probe failed") {
+	if !strings.Contains(text, "shared session profile probe finished") ||
+		!strings.Contains(text, "result_class=error") {
 		t.Fatalf("expected stream profile probe failure log, got %q", text)
 	}
 	if strings.Contains(text, "probe:secret@") || strings.Contains(text, "token=abc123") {

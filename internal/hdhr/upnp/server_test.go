@@ -350,6 +350,49 @@ func TestServerRespondsToContentDirectorySearchTarget(t *testing.T) {
 	}
 }
 
+func TestHostForRemotePreservesExplicitAdvertisedHTTPHost(t *testing.T) {
+	t.Parallel()
+
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0",
+		DeviceID:   "1234ABCD",
+		HTTPAddr:   "192.0.2.44:5004",
+	})
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+	defer srv.Close()
+
+	srv.localAddrResolver = func(*net.UDPAddr) (*net.UDPAddr, error) {
+		return &net.UDPAddr{IP: net.ParseIP("198.51.100.99")}, nil
+	}
+
+	host := srv.hostForRemote(&net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 1900})
+	if host != "192.0.2.44" {
+		t.Fatalf("hostForRemote() = %q, want 192.0.2.44", host)
+	}
+}
+
+func TestLocationForRemotePrefersExplicitLegacyAdvertisedHostAndPort(t *testing.T) {
+	t.Parallel()
+
+	srv, err := NewServer(Config{
+		ListenAddr:     "127.0.0.1:0",
+		DeviceID:       "1234ABCD",
+		HTTPAddr:       "127.0.0.1:5004",
+		LegacyHTTPAddr: "hdhr.example:80",
+	})
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+	defer srv.Close()
+
+	got := srv.locationForRemote(&net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 1900})
+	if got != "http://hdhr.example:80/upnp/device.xml" {
+		t.Fatalf("locationForRemote() = %q, want http://hdhr.example:80/upnp/device.xml", got)
+	}
+}
+
 func TestServerRespondsToATSCPrimarySearchTarget(t *testing.T) {
 	srv, err := NewServer(Config{
 		ListenAddr: "127.0.0.1:0",

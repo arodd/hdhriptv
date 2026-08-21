@@ -648,6 +648,96 @@ func TestChannelDVRMappingLifecycle(t *testing.T) {
 	}
 }
 
+func TestApplyChannelDVRMappingsRollsBackOnTriggerFailure(t *testing.T) {
+	ctx := context.Background()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertPlaylistItems(ctx, []playlist.Item{
+		{
+			ItemKey:    "src:bulk:one",
+			ChannelKey: "tvg:bulk:one",
+			Name:       "Bulk One",
+			Group:      "News",
+			StreamURL:  "http://example.com/bulk-one.ts",
+		},
+		{
+			ItemKey:    "src:bulk:two",
+			ChannelKey: "tvg:bulk:two",
+			Name:       "Bulk Two",
+			Group:      "News",
+			StreamURL:  "http://example.com/bulk-two.ts",
+		},
+	}); err != nil {
+		t.Fatalf("UpsertPlaylistItems() error = %v", err)
+	}
+
+	first, err := store.CreateChannelFromItem(ctx, "src:bulk:one", "", "", nil, 100)
+	if err != nil {
+		t.Fatalf("CreateChannelFromItem(first) error = %v", err)
+	}
+	second, err := store.CreateChannelFromItem(ctx, "src:bulk:two", "", "", nil, 101)
+	if err != nil {
+		t.Fatalf("CreateChannelFromItem(second) error = %v", err)
+	}
+
+	instance, err := store.GetDVRInstance(ctx)
+	if err != nil {
+		t.Fatalf("GetDVRInstance() error = %v", err)
+	}
+
+	if _, err := store.db.ExecContext(
+		ctx,
+		fmt.Sprintf(`
+			CREATE TRIGGER fail_second_dvr_mapping
+			BEFORE INSERT ON published_channel_dvr_map
+			WHEN NEW.channel_id = %d
+			BEGIN
+				SELECT RAISE(ABORT, 'boom');
+			END
+		`, second.ChannelID),
+	); err != nil {
+		t.Fatalf("create fail_second_dvr_mapping trigger error = %v", err)
+	}
+
+	err = store.ApplyChannelDVRMappings(ctx, []dvr.ChannelMapping{
+		{
+			ChannelID:        first.ChannelID,
+			DVRInstanceID:    instance.ID,
+			DVRLineupID:      "USA-MN22577-X",
+			DVRLineupChannel: "118",
+			DVRStationRef:    "97047",
+		},
+		{
+			ChannelID:        second.ChannelID,
+			DVRInstanceID:    instance.ID,
+			DVRLineupID:      "USA-MN22577-X",
+			DVRLineupChannel: "119",
+			DVRStationRef:    "97048",
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("ApplyChannelDVRMappings() error = %v, want trigger failure", err)
+	}
+
+	var count int
+	if err := store.db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM published_channel_dvr_map WHERE channel_id IN (?, ?)`,
+		first.ChannelID,
+		second.ChannelID,
+	).Scan(&count); err != nil {
+		t.Fatalf("count persisted mappings error = %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("persisted mapping count = %d, want 0 after rollback", count)
+	}
+}
+
 func TestListChannelsForDVRSyncExcludesDynamicGeneratedByDefault(t *testing.T) {
 	ctx := context.Background()
 

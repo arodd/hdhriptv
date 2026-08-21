@@ -53,6 +53,9 @@ func (s *Store) AddFavorite(ctx context.Context, itemKey string, startGuideNumbe
 	).Scan(&nextOrder); err != nil {
 		return favorites.Favorite{}, fmt.Errorf("query next channel order: %w", err)
 	}
+	if err := channels.ValidateTraditionalGuideRange(startGuideNumber, nextOrder+1); err != nil {
+		return favorites.Favorite{}, fmt.Errorf("validate traditional guide range: %w", err)
+	}
 
 	now := time.Now().Unix()
 	guideNumber := strconv.Itoa(startGuideNumber + nextOrder)
@@ -363,6 +366,10 @@ func applyChannelOrderTx(
 	startGuideNumber int,
 	updatedAt int64,
 ) error {
+	if err := channels.ValidateTraditionalGuideRange(startGuideNumber, len(orderedIDs)); err != nil {
+		return fmt.Errorf("validate traditional guide range: %w", err)
+	}
+
 	tempStmt, err := tx.PrepareContext(ctx, `UPDATE published_channels SET order_index = ?, guide_number = ?, updated_at = ? WHERE channel_id = ?`)
 	if err != nil {
 		return fmt.Errorf("prepare temp reorder statement: %w", err)

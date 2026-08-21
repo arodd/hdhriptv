@@ -98,11 +98,12 @@ type AutoPrioritizeOptions struct {
 
 // AutoPrioritizeJob analyzes source quality and rewrites per-channel source order.
 type AutoPrioritizeJob struct {
-	settings AutoPrioritizeSettingsStore
-	channels AutoPrioritizeChannelStore
-	metrics  AutoPrioritizeMetricsStore
-	analyzer StreamAnalyzer
-	opts     AutoPrioritizeOptions
+	settings   AutoPrioritizeSettingsStore
+	channels   AutoPrioritizeChannelStore
+	metrics    AutoPrioritizeMetricsStore
+	analyzerMu sync.RWMutex
+	analyzer   StreamAnalyzer
+	opts       AutoPrioritizeOptions
 }
 
 func NewAutoPrioritizeJob(
@@ -168,6 +169,10 @@ func (j *AutoPrioritizeJob) Run(ctx context.Context, run *RunContext) error {
 	if run == nil {
 		return fmt.Errorf("run context is required")
 	}
+	streamAnalyzer := j.currentAnalyzer()
+	if streamAnalyzer == nil {
+		return fmt.Errorf("auto-prioritize analyzer is not configured")
+	}
 
 	scope := j.resolveAnalysisScope(ctx)
 
@@ -205,6 +210,10 @@ func (j *AutoPrioritizeJob) Run(ctx context.Context, run *RunContext) error {
 	sourceIDsByItem := make(map[string][]int64)
 	sourceIDSeenByItem := make(map[string]map[int64]struct{})
 	metricsByItem := make(map[string]StreamMetric)
+	precomputedAnalysis := analysisAggregate{
+		ByItem:       make(map[string]StreamMetric),
+		ErrorBuckets: make(map[string]int),
+	}
 	tasks := make([]analysisTask, 0)
 	queuedItemKeys := make(map[string]struct{})
 	cacheHits := 0
@@ -269,6 +278,7 @@ func (j *AutoPrioritizeJob) Run(ctx context.Context, run *RunContext) error {
 					Error:      "stream URL is empty",
 				}
 				metricsByItem[itemKey] = metric
+				precomputedAnalysis.addMetric(metric)
 				continue
 			}
 
@@ -306,9 +316,12 @@ func (j *AutoPrioritizeJob) Run(ctx context.Context, run *RunContext) error {
 		// should still run bounded retries so transient contention can recover.
 		workers = 1
 	}
-	analysisResult, err := j.analyzePending(ctx, tasks, workers, sourceProbeAvailability, now)
+	analysisResult, err := j.analyzePending(ctx, streamAnalyzer, tasks, workers, sourceProbeAvailability, now)
 	if err != nil {
 		return err
+	}
+	for _, metric := range precomputedAnalysis.ByItem {
+		analysisResult.addMetric(metric)
 	}
 	for itemKey, metric := range analysisResult.ByItem {
 		metricsByItem[itemKey] = metric
@@ -377,6 +390,27 @@ func (j *AutoPrioritizeJob) Run(ctx context.Context, run *RunContext) error {
 	}
 
 	return nil
+}
+
+// ReplaceAnalyzer swaps the analyzer used by future auto-prioritize runs.
+// In-flight runs keep the analyzer snapshot they acquired at Run() start.
+func (j *AutoPrioritizeJob) ReplaceAnalyzer(streamAnalyzer StreamAnalyzer) error {
+	if streamAnalyzer == nil {
+		return fmt.Errorf("auto-prioritize analyzer is required")
+	}
+	j.analyzerMu.Lock()
+	j.analyzer = streamAnalyzer
+	j.analyzerMu.Unlock()
+	return nil
+}
+
+func (j *AutoPrioritizeJob) currentAnalyzer() StreamAnalyzer {
+	if j == nil {
+		return nil
+	}
+	j.analyzerMu.RLock()
+	defer j.analyzerMu.RUnlock()
+	return j.analyzer
 }
 
 func (j *AutoPrioritizeJob) listChannelSourcesBestEffort(
@@ -645,8 +679,42 @@ type analysisAggregate struct {
 	ErrorBuckets map[string]int
 }
 
+func (a *analysisAggregate) addMetric(metric StreamMetric) {
+	if a == nil {
+		return
+	}
+	itemKey := strings.TrimSpace(metric.ItemKey)
+	if itemKey == "" {
+		return
+	}
+	if a.ByItem == nil {
+		a.ByItem = make(map[string]StreamMetric)
+	}
+	if a.ErrorBuckets == nil {
+		a.ErrorBuckets = make(map[string]int)
+	}
+	if _, exists := a.ByItem[itemKey]; exists {
+		return
+	}
+
+	metric.ItemKey = itemKey
+	a.ByItem[itemKey] = metric
+	a.Count++
+	if strings.TrimSpace(metric.Error) == "" {
+		return
+	}
+
+	a.Errors++
+	bucket := classifyAnalysisError(metric.Error)
+	if bucket == "" {
+		bucket = "other"
+	}
+	a.ErrorBuckets[bucket]++
+}
+
 func (j *AutoPrioritizeJob) analyzePending(
 	ctx context.Context,
+	streamAnalyzer StreamAnalyzer,
 	tasks []analysisTask,
 	workers int,
 	sourceProbeAvailability map[int64]int,
@@ -772,7 +840,7 @@ func (j *AutoPrioritizeJob) analyzePending(
 						probeContentionAttempts = 0
 					}
 
-					probe, err := j.analyzer.Analyze(probeCtx, task.StreamURL)
+					probe, err := streamAnalyzer.Analyze(probeCtx, task.StreamURL)
 					if probeLease != nil {
 						probeLease.Release()
 					}
@@ -853,19 +921,7 @@ func (j *AutoPrioritizeJob) analyzePending(
 	close(resultCh)
 
 	for metric := range resultCh {
-		if metric.ItemKey == "" {
-			continue
-		}
-		result.ByItem[metric.ItemKey] = metric
-		result.Count++
-		if strings.TrimSpace(metric.Error) != "" {
-			result.Errors++
-			bucket := classifyAnalysisError(metric.Error)
-			if bucket == "" {
-				bucket = "other"
-			}
-			result.ErrorBuckets[bucket]++
-		}
+		result.addMetric(metric)
 	}
 
 	fatalMu.Lock()

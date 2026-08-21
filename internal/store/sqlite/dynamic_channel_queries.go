@@ -21,6 +21,9 @@ const dynamicChannelQuerySelectColumns = `
 		COALESCE(source_ids_json, '[]'),
 		COALESCE(search_query, ''),
 		COALESCE(search_regex, 0),
+		quality_min_bitrate_bps,
+		quality_min_resolution,
+		quality_min_fps,
 		order_index,
 		COALESCE(last_count, 0),
 		COALESCE(truncated_by, 0),
@@ -124,6 +127,7 @@ func (s *Store) CreateDynamicChannelQuery(ctx context.Context, create channels.D
 	groupNamesJSON := marshalGroupNamesJSON(groupNames)
 	sourceIDs := channels.NormalizeSourceIDs(create.SourceIDs)
 	sourceIDsJSON := marshalSourceIDsJSON(sourceIDs)
+	floorBitrate, floorResolution, floorFPS := qualityFloorNulls(create.QualityFloor)
 	result, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO dynamic_channel_queries (
@@ -134,6 +138,9 @@ func (s *Store) CreateDynamicChannelQuery(ctx context.Context, create channels.D
 				source_ids_json,
 				search_query,
 				search_regex,
+				quality_min_bitrate_bps,
+				quality_min_resolution,
+				quality_min_fps,
 				order_index,
 				last_count,
 				truncated_by,
@@ -141,7 +148,7 @@ func (s *Store) CreateDynamicChannelQuery(ctx context.Context, create channels.D
 				created_at,
 				updated_at
 			)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`,
 		boolToInt(enabled),
 		strings.TrimSpace(create.Name),
 		channels.GroupNameAlias(groupNames),
@@ -149,6 +156,9 @@ func (s *Store) CreateDynamicChannelQuery(ctx context.Context, create channels.D
 		sourceIDsJSON,
 		create.SearchQuery,
 		boolToInt(create.SearchRegex),
+		floorBitrate,
+		floorResolution,
+		floorFPS,
 		nextOrderIndex,
 		now,
 		now,
@@ -209,6 +219,9 @@ func (s *Store) UpdateDynamicChannelQuery(ctx context.Context, queryID int64, up
 	if update.SearchRegex != nil {
 		current.SearchRegex = *update.SearchRegex
 	}
+	if update.QualityFloor != nil {
+		current.QualityFloor = update.QualityFloor
+	}
 	if current.SearchRegex {
 		if err := validateCatalogSearchRegexQuery(current.SearchQuery); err != nil {
 			return channels.DynamicChannelQuery{}, err
@@ -218,6 +231,7 @@ func (s *Store) UpdateDynamicChannelQuery(ctx context.Context, queryID int64, up
 	updatedAt := time.Now().UTC().Unix()
 	groupNamesJSON := marshalGroupNamesJSON(current.GroupNames)
 	sourceIDsJSON := marshalSourceIDsJSON(current.SourceIDs)
+	floorBitrate, floorResolution, floorFPS := qualityFloorNulls(current.QualityFloor)
 	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE dynamic_channel_queries
@@ -228,6 +242,9 @@ func (s *Store) UpdateDynamicChannelQuery(ctx context.Context, queryID int64, up
 		     source_ids_json = ?,
 		     search_query = ?,
 		     search_regex = ?,
+		     quality_min_bitrate_bps = ?,
+		     quality_min_resolution = ?,
+		     quality_min_fps = ?,
 		     updated_at = ?
 		 WHERE query_id = ?`,
 		boolToInt(current.Enabled),
@@ -237,6 +254,9 @@ func (s *Store) UpdateDynamicChannelQuery(ctx context.Context, queryID int64, up
 		sourceIDsJSON,
 		current.SearchQuery,
 		boolToInt(current.SearchRegex),
+		floorBitrate,
+		floorResolution,
+		floorFPS,
 		updatedAt,
 		queryID,
 	); err != nil {
@@ -268,21 +288,7 @@ func (s *Store) DeleteDynamicChannelQuery(ctx context.Context, queryID int64) er
 		return channels.ErrDynamicQueryNotFound
 	}
 
-	if err := deleteDynamicGeneratedChannelChildRowsTx(ctx, tx, queryID); err != nil {
-		return err
-	}
-
-	if _, err := tx.ExecContext(
-		ctx,
-		`DELETE FROM published_channels
-		 WHERE channel_class = ?
-		   AND dynamic_query_id = ?`,
-		channels.ChannelClassDynamicGenerated,
-		queryID,
-	); err != nil {
-		return fmt.Errorf("delete generated dynamic channels for query %d: %w", queryID, err)
-	}
-	if err := runOrphanChannelChildRowPruneSafetyCheckTx(ctx, tx); err != nil {
+	if _, err := deleteDynamicGeneratedChannelsForQueryTx(ctx, tx, queryID); err != nil {
 		return err
 	}
 
@@ -582,6 +588,9 @@ func scanDynamicChannelQueryRow(scanner dynamicChannelQueryScanner) (channels.Dy
 		searchRegexInt int
 		groupNamesJSON string
 		sourceIDsJSON  string
+		minBitrateBPS  sql.NullInt64
+		minResolution  sql.NullInt64
+		minFPS         sql.NullFloat64
 	)
 	if err := scanner.Scan(
 		&query.QueryID,
@@ -592,6 +601,9 @@ func scanDynamicChannelQueryRow(scanner dynamicChannelQueryScanner) (channels.Dy
 		&sourceIDsJSON,
 		&query.SearchQuery,
 		&searchRegexInt,
+		&minBitrateBPS,
+		&minResolution,
+		&minFPS,
 		&query.OrderIndex,
 		&query.LastCount,
 		&query.TruncatedBy,
@@ -607,6 +619,7 @@ func scanDynamicChannelQueryRow(scanner dynamicChannelQueryScanner) (channels.Dy
 	query.GroupName, query.GroupNames = normalizeStoredGroupNames(query.GroupName, groupNamesJSON)
 	query.SourceIDs = normalizeStoredSourceIDs(sourceIDsJSON)
 	query.SearchQuery = strings.TrimSpace(query.SearchQuery)
+	query.QualityFloor = qualityFloorFromNulls(minBitrateBPS, minResolution, minFPS)
 	if query.LastCount < 0 {
 		query.LastCount = 0
 	}

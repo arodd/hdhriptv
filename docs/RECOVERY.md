@@ -8,23 +8,62 @@ DVR clients like Channels DVR disconnect from a stream when they stop receiving 
 
 The recovery subsystem addresses this by:
 
-1. Detecting stalls via a watchdog timer that monitors the last-publish timestamp
-2. Selecting an alternate or restarted source within a configurable deadline
-3. Emitting keepalive filler bytes to subscribers during the recovery window so clients do not time out
+1. Detecting a soft no-publish gap via a watchdog timer
+2. Starting subscriber filler while leaving the current producer and FFmpeg reconnect alive
+3. Returning to live through a serialized boundary when bytes resume, or escalating once to hard source recovery when the grace expires
+4. Selecting an alternate or restarted source within a configurable deadline after hard escalation
 
-All recovery logic lives in the shared session layer (`shared_session.go`). Each `sharedRuntimeSession` runs a main loop (`run()`) that calls `runCycle()` per source. When a cycle ends (stall, EOF, or error), recovery begins.
+All recovery logic lives in the shared session layer (`shared_session.go`). Each `sharedRuntimeSession` runs a main loop (`run()`) that calls `runCycle()` per source. A self-recovered soft gap does not end the cycle. EOF, explicit producer error, manual recovery, or grace expiry enters hard recovery.
 
 ## Stall Detection
 
 The stall watchdog runs inside `runCycle()` as a polling ticker. It checks `pump.Stats().LastPublishAt` against wall-clock time.
 
-**Detection logic** (lines 1808-1893 of `shared_session.go`):
-- A ticker fires every 250ms (or `stallDetect/2` if `stallDetect` is smaller, floored at 50ms)
-- On each tick, if `time.Since(lastPublishAt) >= stallDetect` and no stall has been detected yet, the stall flag is set and the pump context is canceled
-- Detection only fires when at least one subscriber is connected
-- Manual recovery requests are also received on this same select loop via `manualRecoveryCh`
+**Detection logic:**
 
-When a stall is detected, `stallCount` is incremented and the pump's context is canceled, causing the current reader to drain and the cycle to end with an error.
+- A ticker fires every 250ms. Short `STALL_DETECT` values reduce it to
+  `stallDetect/2` with a 50ms floor; a still-shorter
+  `STALL_FAILOVER_GRACE` reduces it again to `grace/2` with a 25ms floor.
+- At `STALL_DETECT` (default 4s), the session enters `SOFT_GAP`, starts filler, and keeps the pump/FFmpeg process alive.
+- Filler onset is two-tier. At detection the session starts the decoder-neutral grace filler (`RECOVERY_FILLER_GRACE_MODE`, default `null`; `none` restores immediate full-filler onset). NULL/PSI packets keep client sockets fed without touching real-PID continuity counters or decoder state, and no `live_to_keepalive` boundary is published, so a gap that self-heals within grace resumes live output transparently. On grace expiry (or manual/EOF escalation into hard recovery) the grace filler is promoted to the full `RECOVERY_FILLER_MODE` filler with the standard transition boundary.
+- A live publisher that returns before `STALL_FAILOVER_GRACE` expires drains filler, emits the existing `keepalive_to_live` continuity boundary (full tier only), then publishes live data under one coordinator lock.
+- At `STALL_DETECT + STALL_FAILOVER_GRACE` (8s by default), either the timer or a concurrently arriving live packet wins exactly once. Timer victory increments `stall_count`, cancels the pump, and enters hard recovery without restarting filler.
+- EOF, producer errors, and manual recovery bypass the grace. Detection only protects sessions with a subscriber; filler is stopped when subscriber count reaches zero.
+
+`stall_count` retains hard-stall semantics. Soft gaps instead increment
+`stream_soft_gaps_total{outcome="self_recovered|escalated|ended"}` and expose
+per-session soft-gap counters.
+
+## Quality Floors
+
+Quality floors demote and fail over sources whose measured quality is below
+configured minimums. There is no rules engine: three numeric thresholds with
+simple inheritance.
+
+**Configuration levels** (each field optional; omitted inherits the next
+level up; explicit `0` disables at that level):
+
+1. Global: `QUALITY_FLOOR_MIN_BITRATE_BPS`, `QUALITY_FLOOR_MIN_RESOLUTION`
+   (video height in pixels), `QUALITY_FLOOR_MIN_FPS` (all default `0` =
+   disabled).
+2. Channel: `quality_floor` on `PATCH /api/channels/{channelID}`.
+3. Dynamic block: `quality_floor` on dynamic channel queries, propagated to
+   generated channels by dynamic sync.
+
+**Enforcement points:**
+
+- Post-graduation profile probe (`recovery_reason=quality_floor` from
+  resolution/fps/probed-bitrate violations; unknown probe metrics are
+  skipped).
+- Live watchdog tick: the lifetime-average bitrate estimate of a graduated
+  source (`estimateCurrentBitrateBPS`) against the bitrate floor. A trickling
+  stream that never fully stalls is caught here. Checks are skipped while a
+  soft gap is active so stall handling owns those windows.
+- Violations log `shared session quality floor violated` with
+  `metric`/`measured`/`floor`/`evaluation_source` and trigger recovery through
+  the manual-recovery path. Unlike UI-triggered recovery, quality-floor
+  recovery is treated as a real source failure: the failure is recorded in
+  source health so failover reselection ranks the offending source lower.
 
 ## Recovery Policies
 
@@ -159,7 +198,7 @@ For `null` and `psi` modes, the `RECOVERY_FILLER_INTERVAL` (default 200ms) contr
 
 When switching between live and keepalive (and back), transition boundary markers are published to the ring buffer:
 - `live_to_keepalive`: emitted when recovery keepalive starts
-- `keepalive_to_live`: emitted when keepalive stops for any reason, including successful source establishment **and** terminal recovery failure paths (budget exhaustion, hard deadline, no subscribers). The stop callback runs unconditionally before the recovery error is checked (`shared_session.go` lines 1792–1794), so consumers should not assume this marker means a new source is ready — only that keepalive emission has ended
+- `keepalive_to_live`: emitted when keepalive stops for a successful source establishment or a soft-gap self-recovery. Terminal recovery paths suppress this boundary, so consumers do not receive a false live-transition signal when no replacement source is ready.
 
 ### Timeline Continuity Across `live -> keepalive -> live`
 
@@ -209,16 +248,19 @@ With `STRICT_CONTINUITY=1`, the run fails on ffplay continuity/decode warnings a
 
 | Timer / Constant | Default | Config Flag / Env Var | Purpose |
 |---|---|---|---|
-| `STALL_DETECT` | 4s | `--stall-detect` / `STALL_DETECT` | No-publish duration before stall detection triggers recovery |
+| `STALL_DETECT` | 4s | `--stall-detect` / `STALL_DETECT` | No-publish duration before soft-gap filler starts; producer remains alive |
+| `STALL_FAILOVER_GRACE` | 4s | `--stall-failover-grace` / `STALL_FAILOVER_GRACE` | Additional producer-resume grace before hard recovery; 0 restores legacy behavior |
 | `STALL_HARD_DEADLINE` | 32s | `--stall-hard-deadline` / `STALL_HARD_DEADLINE` | Maximum time for entire recovery attempt before session close |
 | `STARTUP_TIMEOUT` | 12s | `--startup-timeout` / `STARTUP_TIMEOUT` | Per-source startup timeout (connecting + probe bytes) |
 | `FAILOVER_TOTAL_TIMEOUT` | 32s | `--failover-total-timeout` / `FAILOVER_TOTAL_TIMEOUT` | Total budget for iterating through source candidates during startup/recovery |
 | `MAX_FAILOVERS` | 3 | `--max-failovers` / `MAX_FAILOVERS` | Maximum fallback source attempts after primary (0 = try all) |
 | `STALL_MAX_FAILOVERS_PER_STALL` | 3 | `--stall-max-failovers-per-stall` / `STALL_MAX_FAILOVERS_PER_STALL` | Maximum failover attempts per detected stall event |
-| `CYCLE_FAILURE_MIN_HEALTH` | 20s | `--cycle-failure-min-health` / `CYCLE_FAILURE_MIN_HEALTH` | Minimum source healthy uptime before recovery failures are persisted to health tracking |
+| `CYCLE_FAILURE_MIN_HEALTH` | 20s | `--cycle-failure-min-health` / `CYCLE_FAILURE_MIN_HEALTH` | Continuous publication before source success is recorded for initial or recovery selections |
+| `SOURCE_PROFILE_FRESHNESS` | 24h | `--source-profile-freshness` / `SOURCE_PROFILE_FRESHNESS` | Fresh persisted profiles suppress a redundant post-graduation probe |
 | `RECOVERY_FILLER_INTERVAL` | 200ms | `--recovery-filler-interval` / `RECOVERY_FILLER_INTERVAL` | Interval between null/psi keepalive chunk emissions |
 | `RECOVERY_FILLER_ENABLED` | true | `--recovery-filler-enabled` / `RECOVERY_FILLER_ENABLED` | Enable keepalive filler during recovery |
 | `RECOVERY_FILLER_MODE` | `slate_av` | `--recovery-filler-mode` / `RECOVERY_FILLER_MODE` | Keepalive mode: `null`, `psi`, or `slate_av` |
+| `RECOVERY_FILLER_GRACE_MODE` | `null` | `--recovery-filler-grace-mode` / `RECOVERY_FILLER_GRACE_MODE` | Decoder-neutral filler during the stall-failover grace window (`null`, `psi`, or `none` to start the full filler immediately) |
 | `RECOVERY_FILLER_TEXT` | "Channel recovering..." | `--recovery-filler-text` / `RECOVERY_FILLER_TEXT` | Text overlay for slate_av filler |
 | `RECOVERY_FILLER_ENABLE_AUDIO` | true | `--recovery-filler-enable-audio` / `RECOVERY_FILLER_ENABLE_AUDIO` | Include silent AAC audio in slate_av filler |
 | `UPSTREAM_OVERLIMIT_COOLDOWN` | 3s | `--upstream-overlimit-cooldown` / `UPSTREAM_OVERLIMIT_COOLDOWN` | Per-provider-scope cooldown after HTTP 429 upstream failures |
@@ -228,13 +270,13 @@ With `STRICT_CONTINUITY=1`, the run fails on ffplay continuity/decode warnings a
 | `TUNE_BACKOFF_INTERVAL` | 1m | `--tune-backoff-interval` / `TUNE_BACKOFF_INTERVAL` | Rolling window for counting per-channel startup failures |
 | `TUNE_BACKOFF_COOLDOWN` | 20s | `--tune-backoff-cooldown` / `TUNE_BACKOFF_COOLDOWN` | Cooldown duration applied when tune backoff threshold is exceeded |
 | `PREEMPT_SETTLE_DELAY` | 500ms | `--preempt-settle-delay` / `PREEMPT_SETTLE_DELAY` | Delay before reusing preempted tuner slots |
-| `STARTUP_RANDOM_ACCESS_RECOVERY_ONLY` | true | `--startup-random-access-recovery-only` / `STARTUP_RANDOM_ACCESS_RECOVERY_ONLY` | Enforce random-access startup gating only during recovery (not initial startup) |
+| `STARTUP_RANDOM_ACCESS_RECOVERY_ONLY` | false | `--startup-random-access-recovery-only` / `STARTUP_RANDOM_ACCESS_RECOVERY_ONLY` | `false` gives initial/recovery random-access parity; `true` is the initial-startup compatibility rollback |
 
 ### Hardcoded Timing Constants
 
 | Constant | Value | Location | Purpose |
 |---|---|---|---|
-| Stall check ticker | 250ms | `shared_session.go` `runCycle` | Polling interval for stall watchdog (adjusted to `stallDetect/2` if smaller, floor 50ms) |
+| Stall check ticker | 250ms | `shared_session.go` `runCycle` | Polling interval for the watchdog: reduced to `stallDetect/2` when smaller (50ms floor), then to `stallFailoverGrace/2` when still smaller (25ms floor) |
 | `recoveryRetryBackoff` base | 250ms | `shared_session.go` | Initial backoff for source-EOF same-source recovery pacing |
 | `recoveryRetryBackoff` cap | 2s | `shared_session.go` | Maximum backoff for source-EOF same-source recovery pacing |
 | `recoveryCycleBudgetMultiplier` | 8 | `shared_session.go` | Multiplier applied to per-stall attempt limit for burst budget |
@@ -259,10 +301,6 @@ With `STRICT_CONTINUITY=1`, the run fails on ffplay continuity/decode warnings a
 | `recoveryTransientPenaltyResetWindow` | 45s | `shared_session.go` | Window after which short-lived penalty counter resets |
 | `recoveryTransientPenaltyStateTTL` | 2m | `shared_session.go` | TTL for short-lived penalty tracking state per source |
 | `sameSourceReselectAlertThreshold` | 3 | `shared_session.go` | Reselect count before churn alert appears in tuner status |
-| `profileProbeRecoveryDelayMin` | 100ms | `shared_session.go` | Minimum delay before profile probe after recovery source selection |
-| `profileProbeRecoveryDelayMax` | 5s | `shared_session.go` | Maximum delay before profile probe after recovery source selection |
-| `profileProbeRestartCooldownMin` | 100ms | `shared_session.go` | Minimum cooldown between profile probe restarts |
-| `profileProbeRestartCooldownMax` | 2s | `shared_session.go` | Maximum cooldown between profile probe restarts |
 | `clientPreemptWait` | 2s | `tuners.go` | Timeout waiting for preempted tuner to release |
 | Default filler resolution | 1280x720 | `recovery_filler.go` | Default slate_av resolution when no source profile is known |
 | Default filler frame rate | 29.97 fps | `recovery_filler.go` | Default slate_av frame rate |
@@ -373,18 +411,46 @@ POST /api/admin/tuners/recovery
 
 The recovery reason in telemetry will show the normalized reason string (e.g., `ui_manual_trigger`).
 
-## Source Health During Recovery
+## Source Health Probation
 
-The `CYCLE_FAILURE_MIN_HEALTH` guard (default 20s) controls whether recovery-cycle source failures are persisted to the source health tracking database.
+`CYCLE_FAILURE_MIN_HEALTH` (default 20s) is the continuous-publication
+probation window for every initial and recovery source selection. Passing the
+startup probe no longer records source success by itself.
 
-**Logic in `shouldTrackCycleFailure()`:**
-- If `cycleFailureMinHealth` is 0 (disabled), all failures are always persisted
-- If the source was selected during a `recovery_cycle_*` and has been healthy for less than `cycleFailureMinHealth`, the failure is **not persisted**
-- This prevents recovery "churn" from permanently penalizing sources that failed only because they were tested briefly during recovery
+- Each selection receives a monotonically increasing generation and captures
+  pump byte/chunk baselines.
+- Graduation requires the same generation, at least one live chunk and byte,
+  no unresolved soft gap, a live session context, and continuous healthy time
+  through the configured threshold.
+- A self-recovered soft gap restarts the continuous-health clock at the first
+  resumed live packet.
+- Graduation stages exactly one success event for that generation and only
+  then clears historical failure/cooldown state.
+- When the last subscriber remains absent through clean idle teardown, a
+  still-publishing probationary source records `clean_idle` success after
+  `max(min(CYCLE_FAILURE_MIN_HEALTH, SESSION_IDLE_TIMEOUT),
+  ceil(CYCLE_FAILURE_MIN_HEALTH/2))` for a positive idle timeout. With defaults
+  the threshold is therefore 10 seconds, not the five-second idle window. This
+  lets healthy shorter sessions clear stale state without allowing a very
+  brief surf session to erase repeated early-failure history. A disabled idle
+  timeout uses the full probation window.
+- Stall escalation, EOF, or producer error before graduation persists
+  `startup_passed_unstable_stall`, `_eof`, or `_error` without an intervening
+  success. Repeated early failures can therefore accumulate normal backoff.
+- Session/manual cancellation terminates probation without marking a synthetic
+  manual source failure.
+- Setting the value to `0` is the emergency rollback to immediate success
+  recording.
 
-Sources selected during initial startup always have their failures persisted regardless of uptime.
-
-The direct cycle-ending failure (the source that was actively streaming when the stall occurred) is always recorded. Only recovery-attempt startup failures are subject to the minimum health gate.
+Out-of-band profile probing also waits for graduation, so a probationary live
+source does not compete with a second ffprobe provider connection. Profiles
+newer than `SOURCE_PROFILE_FRESHNESS` skip the probe; remaining probes are
+exact-URL singleflight and provider-host serialized. The provider-scope
+semaphore cache is capped at 256 entries, pruning idle least-recently-used
+scopes in O(1). When all cached scopes are active, provider scopes are assigned
+across 16 deterministic bounded overflow shards rather than one global
+semaphore. `stream_profile_probe_scope_overflow_total` exposes entry into this
+degraded-capacity path.
 
 ## Telemetry and Observability
 
@@ -392,7 +458,15 @@ The direct cycle-ending failure (the source that was actively streaming when the
 
 | Field | Description |
 |---|---|
+| `session_id` | Stable runtime/history ID for correlating every session lifecycle event |
+| `source_selection_generation` | Monotonic source selection generation within the session |
 | `stall_count` | Total stall detections for this session |
+| `soft_gap_active` | Whether filler currently protects a recoverable live gap |
+| `soft_gap_generation` | Monotonic soft-gap generation |
+| `soft_gap_self_recovered_count` | Gaps that returned to the same producer inside grace |
+| `soft_gap_escalated_count` | Gaps that crossed the hard-failover threshold |
+| `source_probationary` | Whether the current selection still awaits health graduation |
+| `source_probation_outcome` | `probationary`, `graduated`, `clean_idle`, `stall`, `eof`, `error`, or `canceled` |
 | `recovery_cycle` | Current/last recovery cycle number |
 | `recovery_reason` | Reason for current/last recovery (`stall`, `source_eof`, `ui_manual_trigger`, `upstream_429`, etc.) |
 | `recovery_transition_mode` | Configured transition strategy |
@@ -430,13 +504,39 @@ The direct cycle-ending failure (the source that was actively streaming when the
 | `total_recovery_cycles` | Sum of recovery cycles across all sessions |
 | `total_same_source_reselect_count` | Sum of same-source reselections across all sessions |
 
+### Prometheus recovery metrics
+
+| Metric | Bounded labels / meaning |
+|---|---|
+| `stream_soft_gaps_total` | `outcome=self_recovered|escalated|ended` |
+| `stream_soft_gap_seconds` | Completed soft-gap duration histogram |
+| `stream_hard_recoveries_total` | `phase=early` only for the first hard recovery less than 60 seconds after initial source selection; later or slower cycles are `steady`. `reason` is bounded. |
+| `stream_source_probation_total` / `stream_source_probation_seconds` | `graduated`, `clean_idle`, and bounded failure/cancellation outcomes plus duration |
+| `stream_startup_admission_total` / `stream_startup_admission_seconds` | Initial/recovery phase, random-access requirement, bounded outcome, and latency |
+| `stream_profile_probe_total` / `stream_profile_probe_seconds` | Bounded post-graduation probe result and duration |
+| `stream_profile_probe_scope_overflow_total` | Probes assigned to the fixed overflow shard set because all 256 cached provider scopes were active |
+| `stream_subscriber_disconnects_total` | `phase=live|soft_gap|hard_recovery` and bounded disconnect reason |
+
+Channel, source, guide, URL, selection-generation, and session identifiers are
+intentionally excluded from metric labels. Use the structured log correlation
+fields for per-session investigation.
+
 ### Key Log Events
 
 | Log Message | Level | When |
 |---|---|---|
+| `shared session soft gap started` | WARN | Filler starts while the existing producer remains alive |
+| `shared session soft gap recovered` | WARN | Same producer resumes inside grace; no hard recovery |
+| `shared session soft gap escalated` | WARN | Grace expires and hard recovery wins |
+| `shared session soft gap ended` | WARN | The source/session ends during a soft gap without a grace expiry |
+| `shared session source probation started` | INFO | A selected source begins continuous-health probation |
+| `shared session source graduated healthy` | INFO | One success is staged after continuous healthy publication |
+| `shared session source probation completed on clean idle` | INFO | A still-healthy short session stages success at clean idle teardown |
+| `shared session source probation failed` | WARN / INFO | Selection ends before graduation |
+| `shared session profile probe started` | INFO | A post-graduation profile probe begins |
+| `shared session profile probe finished` | INFO | Probe ends with a bounded result class and sanitized URL |
 | `shared session recovery triggered` | WARN | Recovery cycle begins |
 | `shared session recovery cycle budget exhausted` | WARN | Burst budget exceeded, session closing |
-| `shared session cycle failure not persisted before healthy threshold` | INFO | Source failure suppressed by `CYCLE_FAILURE_MIN_HEALTH` |
 | `shared session recovery keepalive started` | INFO | Keepalive filler begins emitting |
 | `shared session recovery keepalive stopped` | INFO | Keepalive filler ends (includes rate/duration stats) |
 | `shared session recovery keepalive fallback` | WARN | Keepalive mode degraded (e.g., slate_av to psi) |
@@ -485,24 +585,29 @@ The default timer values are tuned for typical single-tuner residential setups. 
 
 | Timer | Default | Under Load Guidance |
 |---|---|---|
-| `STALL_DETECT` | 4s | Increase to 6–8s to avoid false stall detection from transient upstream congestion. Values below 3s can cause false positives on busy systems. |
+| `STALL_DETECT` | 4s | Keep near the downstream no-data protection target; raising it delays filler. Use soft-gap outcomes before changing it. |
+| `STALL_FAILOVER_GRACE` | 4s | Increase when normal FFmpeg reconnects regularly escalate; decrease for faster abandonment of truly dead sources. Keep the combined threshold above the bounded FFmpeg timeout/reconnect budget. |
 | `STALL_HARD_DEADLINE` | 32s | Generally safe as-is. Reduce to 16–20s only if fast session teardown is preferred over prolonged recovery attempts. |
 | `STARTUP_TIMEOUT` | 12s | Increase to 15–20s if upstream sources are slow to respond (e.g., remote/CDN sources). |
 | `FAILOVER_TOTAL_TIMEOUT` | 32s | Keep aligned with or below `STALL_HARD_DEADLINE`. Reducing this limits how many alternate sources can be tried. |
 | `SESSION_IDLE_TIMEOUT` | 5s | Increase to 10–15s under load to reduce session teardown/recreation churn when subscribers briefly disconnect. |
 | `UPSTREAM_OVERLIMIT_COOLDOWN` | 3s | Increase to 5–10s if providers enforce strict rate limits (HTTP 429). |
 
-### When to Adjust STALL_DETECT vs STALL_HARD_DEADLINE vs Recovery Filler Mode
+### When to Adjust STALL_DETECT vs STALL_FAILOVER_GRACE vs STALL_HARD_DEADLINE
 
 **Adjust `STALL_DETECT` when:**
-- False stall detections appear in logs (source is healthy but briefly slow) — increase the value
-- Stalls take too long to detect and subscribers drop before recovery starts — decrease the value (but not below 3s)
-- Upstream sources have variable bitrate or bursty delivery patterns — increase to accommodate natural gaps
+- Filler begins too late and subscribers cross their no-data tolerance — decrease it cautiously
+- Normal bitrate/publish cadence itself crosses the soft threshold — increase it, accepting later filler
+
+**Adjust `STALL_FAILOVER_GRACE` when:**
+- `stream_soft_gaps_total{outcome="escalated"}` is high but FFmpeg reconnects soon afterward — increase grace
+- Dead sources remain on filler longer than desired — decrease grace
+- Startup warns that the combined hard threshold preempts the generated FFmpeg timeout/reconnect budget — increase grace or reduce the FFmpeg budget
 
 **Adjust `STALL_HARD_DEADLINE` when:**
 - Recovery takes too long and subscribers give up waiting — decrease to fail fast
 - Sources are slow to start (remote CDNs, cold caches) and recovery is closing sessions that would have recovered — increase to allow more time
-- As a rule of thumb, `STALL_HARD_DEADLINE` should be at least 4x `STALL_DETECT` to allow meaningful recovery attempts
+- Keep it long enough for the configured startup/failover candidate budget after hard escalation
 
 **Adjust recovery filler mode when:**
 - `slate_av` is consuming too much CPU — switch to `psi` or `null` for lower overhead
@@ -517,14 +622,15 @@ Use this table to map observed telemetry signals to the appropriate configuratio
 
 | Signal (field or log event) | Indicates | Config Knob to Adjust |
 |---|---|---|
-| High `stall_count` with stable sources | `STALL_DETECT` is too sensitive | Increase `STALL_DETECT` (e.g., 6–8s) |
+| High self-recovered soft-gap rate with low escalation | Grace is working; upstream pauses are recoverable | No hard-recovery change needed; investigate provider only if subscriber impact remains |
+| High soft-gap escalation followed by immediate same-source recovery | Combined hard threshold is shorter than reconnect envelope | Increase `STALL_FAILOVER_GRACE` or reduce FFmpeg timeout/retry delay |
 | `recovery_cycle` climbing much faster than `stall_count` | Rapid recovery churn within each stall | Check source availability; consider increasing `STALL_HARD_DEADLINE` or `STARTUP_TIMEOUT` |
 | `same_source_reselect_count` climbing | No viable alternates or `failover_source` keeps falling back to same source | Add more sources to the channel lineup; consider `failover_source` policy if only one source exists |
 | `recovery_keepalive_guardrail_count > 0` | Keepalive output rate exceeded expected bitrate threshold | Check source profile bitrate accuracy; if slate_av is overproducing, switch to `psi` or `null` filler mode |
 | `recovery_keepalive_fallback_count > 0` | Configured keepalive mode failed and degraded | Check `recovery_keepalive_fallback_reason`; for `slate_av` failures, verify ffmpeg availability/path and process stderr context (dimensions are normalized automatically) |
 | `sessions_over_reselect_threshold` rising | System-wide source churn across multiple sessions | Review upstream provider stability; increase `UPSTREAM_OVERLIMIT_COOLDOWN` if 429s are involved |
-| `shared session recovery cycle budget exhausted` log | Session hit burst limit and was terminated | Upstream source is unstable; investigate source health or increase `STALL_DETECT` to reduce false triggers |
-| `shared session cycle failure not persisted` log | Recovery churn is being filtered from health tracking | Expected when `CYCLE_FAILURE_MIN_HEALTH` is working; no action needed unless source health data seems incomplete |
+| `shared session recovery cycle budget exhausted` log | Session hit burst limit and was terminated | Upstream source is unstable; inspect probation failures and alternate availability |
+| High `stream_source_probation_total{outcome!~"graduated|clean_idle"}` | Sources pass startup but fail before a healthy completion | Investigate source quality; do not set `CYCLE_FAILURE_MIN_HEALTH=0` except as rollback |
 
 ### Escalation Decision Tree: Choosing a Stall Policy
 

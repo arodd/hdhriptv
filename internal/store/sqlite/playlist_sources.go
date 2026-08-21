@@ -104,7 +104,7 @@ func (s *Store) ensurePrimaryPlaylistSource(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		urlForInsert := playlist.CanonicalPlaylistSourceURL(playlistURL)
+		urlForInsert := playlist.NormalizePlaylistSourceURL(playlistURL)
 		if urlForInsert != "" {
 			available, err := playlistSourceURLAvailableTx(ctx, tx, urlForInsert, 0)
 			if err != nil {
@@ -173,15 +173,15 @@ func normalizePrimaryPlaylistSourceTx(ctx context.Context, tx *sql.Tx, source pl
 		name = fallbackName
 	}
 
-	playlistURL := playlist.CanonicalPlaylistSourceURL(source.PlaylistURL)
-	canonicalFallbackURL := playlist.CanonicalPlaylistSourceURL(fallbackURL)
-	if playlistURL == "" && canonicalFallbackURL != "" {
-		available, err := playlistSourceURLAvailableTx(ctx, tx, canonicalFallbackURL, source.SourceID)
+	playlistURL := playlist.NormalizePlaylistSourceURL(source.PlaylistURL)
+	normalizedFallbackURL := playlist.NormalizePlaylistSourceURL(fallbackURL)
+	if playlistURL == "" && normalizedFallbackURL != "" {
+		available, err := playlistSourceURLAvailableTx(ctx, tx, normalizedFallbackURL, source.SourceID)
 		if err != nil {
 			return err
 		}
 		if available {
-			playlistURL = canonicalFallbackURL
+			playlistURL = normalizedFallbackURL
 		}
 	}
 
@@ -484,7 +484,7 @@ func (s *Store) createPlaylistSourceWithKeyGenerator(ctx context.Context, create
 	if name == "" {
 		return playlist.PlaylistSource{}, fmt.Errorf("name is required")
 	}
-	playlistURL := playlist.CanonicalPlaylistSourceURL(create.PlaylistURL)
+	playlistURL := playlist.NormalizePlaylistSourceURL(create.PlaylistURL)
 	if playlistURL == "" {
 		return playlist.PlaylistSource{}, fmt.Errorf("playlist_url is required")
 	}
@@ -609,14 +609,14 @@ func (s *Store) UpdatePlaylistSource(ctx context.Context, sourceID int64, update
 		current.Name = trimmed
 	}
 	if update.PlaylistURL != nil {
-		canonicalURL := playlist.CanonicalPlaylistSourceURL(*update.PlaylistURL)
-		if canonicalURL == "" && sourceID != primaryPlaylistSourceID {
+		normalizedURL := playlist.NormalizePlaylistSourceURL(*update.PlaylistURL)
+		if normalizedURL == "" && sourceID != primaryPlaylistSourceID {
 			return playlist.PlaylistSource{}, fmt.Errorf("playlist_url is required")
 		}
-		if canonicalURL != current.PlaylistURL {
+		if normalizedURL != current.PlaylistURL {
 			validateURLUniqueness = true
 		}
-		current.PlaylistURL = canonicalURL
+		current.PlaylistURL = normalizedURL
 	}
 	if update.TunerCount != nil {
 		if *update.TunerCount < 1 {
@@ -711,7 +711,7 @@ func (s *Store) BulkUpdatePlaylistSources(ctx context.Context, updates []playlis
 		if name == "" {
 			return fmt.Errorf("playlist_sources[%d].name is required", i)
 		}
-		playlistURL := playlist.CanonicalPlaylistSourceURL(update.PlaylistURL)
+		playlistURL := playlist.NormalizePlaylistSourceURL(update.PlaylistURL)
 		if playlistURL == "" && update.SourceID != primaryPlaylistSourceID {
 			return fmt.Errorf("playlist_sources[%d].playlist_url is required", i)
 		}

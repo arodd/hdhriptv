@@ -3,6 +3,8 @@ package playlist
 import (
 	"net/url"
 	"strings"
+
+	"github.com/arodd/hdhriptv/internal/urlcanon"
 )
 
 // CanonicalPlaylistSourceName returns the normalized comparison key used for
@@ -17,9 +19,18 @@ func CanonicalPlaylistSourceName(raw string) string {
 // Canonicalization rules:
 // - trim surrounding whitespace
 // - lowercase scheme and host
-// - preserve path/query/fragment semantics
+// - elide default ports
+// - strip fragments and volatile auth/session query parameters
+// - sort remaining query parameters deterministically
 // - if parsing fails, fall back to lowercased raw string
 func CanonicalPlaylistSourceURL(raw string) string {
+	return urlcanon.Canonicalize(raw, urlcanon.Options{FallbackToLowercaseRaw: true})
+}
+
+// NormalizePlaylistSourceURL returns the stored playlist URL shape used for
+// fetch operations. It trims surrounding whitespace and lowercases scheme/host
+// without stripping query parameters that may carry real upstream auth tokens.
+func NormalizePlaylistSourceURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""

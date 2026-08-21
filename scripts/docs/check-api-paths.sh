@@ -28,12 +28,13 @@ clean_path() {
 
 # Extract documented API paths from docs/*.md route tables.
 # Table format: | `METHOD` | `/api/path` | ...
-table_paths=$(grep -ohP '\|\s*`(?:GET|POST|PUT|PATCH|DELETE)`\s*\|\s*`(/(?:api|ui)/[^`]+)`' "$DOCS_DIR"/*.md 2>/dev/null \
-  | grep -oP '/(?:api|ui)/[^`]+' || true)
+# Use grep -E/sed so the check works in BusyBox/Alpine environments.
+table_paths=$(grep -hoE '\|[[:space:]]*`(GET|POST|PUT|PATCH|DELETE)`[[:space:]]*\|[[:space:]]*`/(api|ui)/[^`]+' "$DOCS_DIR"/*.md 2>/dev/null \
+  | sed -E 's/.*`(\/(api|ui)\/[^`]+)$/\1/' || true)
 
 # Also capture inline path references like: POST /api/... or GET /api/...
-inline_paths=$(grep -ohP '(?:GET|POST|PUT|PATCH|DELETE)\s+`?(/(?:api|ui)/[a-zA-Z0-9_./{}-]+)' "$DOCS_DIR"/*.md 2>/dev/null \
-  | grep -oP '/(?:api|ui)/[a-zA-Z0-9_./{}-]+' || true)
+inline_paths=$(grep -hoE '(GET|POST|PUT|PATCH|DELETE)[[:space:]]+`?/(api|ui)/[A-Za-z0-9_./{}-]+' "$DOCS_DIR"/*.md 2>/dev/null \
+  | sed -E 's/^(GET|POST|PUT|PATCH|DELETE)[[:space:]]+`?(\/(api|ui)\/[A-Za-z0-9_./{}-]+)$/\2/' || true)
 
 # Merge, clean, and deduplicate.
 all_doc_paths=$(printf '%s\n%s' "$table_paths" "$inline_paths" \
@@ -50,8 +51,7 @@ fi
 
 # Extract registered routes from admin_routes.go.
 # Matches patterns like: mux.Handle("GET /api/...", ...)
-registered_routes=$(grep -oP 'mux\.Handle\(\s*"(?:GET|POST|PUT|PATCH|DELETE)\s+(/[^"]+)"' "$ROUTES_FILE" 2>/dev/null \
-  | grep -oP '/[^"]+' \
+registered_routes=$(sed -nE 's/.*mux\.Handle\([[:space:]]*"(GET|POST|PUT|PATCH|DELETE)[[:space:]]+(\/[^"]+)".*/\2/p' "$ROUTES_FILE" 2>/dev/null \
   | sort -u || true)
 
 # Load allowlist entries (one path per line, # comments allowed).
